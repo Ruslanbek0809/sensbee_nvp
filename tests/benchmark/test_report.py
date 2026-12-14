@@ -761,3 +761,336 @@ def test_an_origin_failed_in_one_seed_is_failed_in_the_average(tmp_path):
     assert (first["status"] == "failed").all() and first[list(METRICS)].isna().all().all()
     cell = cells(metrics, records).set_index(["sensor", "horizon_steps"]).loc[("W", 96)]
     assert cell["n_failed"] == 1 and cell["n_origins"] == 12
+
+
+# Synthetic paired losses on X, with a second station or a model completely missing.
+def _planned_losses():
+    rng = np.random.default_rng(42)
+    origins = pd.date_range("2026-08-06", periods=48, freq="6h")
+    rows = [{"sensor": "X", "origin": o, "model": model, "context": "28d", "horizon_steps": 96,
+             "MAE": v, "MASE": v, "QL": v}
+            for model in ("a", "b") for o, v in zip(origins, rng.uniform(1, 2, len(origins)))]
+    return pd.DataFrame(rows), {"a": {}, "b": {}}, FamilyTest("FX", "a", "28d", "b", "28d")
+
+
+# Independent expected rows. The second row does not exist in the losses, even as a NaN.
+@pytest.mark.parametrize("missing", ["model", "sensor", "context"])
+def test_missing_planned_contrast_counts_in_both_holm_columns(missing):
+    from benchmark.report import family_tests
+    metrics, records, test = _planned_losses()
+    tests = [test]
+    if missing == "model":
+        tests.append(FamilyTest("FX", "absent", "28d", "b", "28d"))
+    if missing == "context":
+        tests.append(FamilyTest("FX", "a", "1d", "b", "1d"))
+    if missing == "sensor":
+        metrics = pd.concat([metrics, metrics[metrics.model == "a"].assign(sensor="Y")])
+    plan = pd.DataFrame([{**vars(test), "sensor": "X", "horizon_steps": 96},
+                         {**vars(tests[-1]), "sensor": "Y" if missing == "sensor" else "X", "horizon_steps": 96}])
+    table = family_tests(metrics, records, tests, planned=plan)
+    assert len(table) == 2 and table.available.tolist() == [True, False]
+    assert table.iloc[1].bandwidth == "unavailable" and table.iloc[1].note
+    for suffix in ("", "_28"):
+        p = table["pvalue" + suffix]
+        adjusted = table["pvalue_holm" + suffix]
+        assert adjusted.iloc[0] == pytest.approx(min(1, 2 * p.iloc[0]))
+        assert np.isnan(p.iloc[1]) and np.isnan(adjusted.iloc[1])
+        assert not table["significant_holm" + suffix].iloc[1]
+
+
+# A missing second position changes the rejection decision in both directions of the lag sensitivity check.
+def test_missing_row_changes_rejection_and_bad_keys_are_refused():
+    from benchmark.report import correct_families
+    _, _, test = _planned_losses()
+    plan = pd.DataFrame([{**vars(test), "sensor": s, "horizon_steps": 96} for s in ("X", "Y")])
+    raw = plan.iloc[:1].assign(pvalue=0.03, pvalue_28=0.02, note="", n_origins=48)
+    result = correct_families(raw, plan)
+    assert result.loc[0, "pvalue_holm"] == pytest.approx(0.06)
+    assert result.loc[0, "pvalue_holm_28"] == pytest.approx(0.04)
+    assert not result.loc[0, "significant_holm"] and result.loc[0, "significant_holm_28"]
+    assert result.loc[0, "bandwidth"] == "depends on the bandwidth"
+    assert correct_families(raw.iloc[:0], plan).bandwidth.tolist() == ["unavailable"] * 2
+    partial = correct_families(raw.assign(pvalue_28=np.nan), plan)
+    assert partial.loc[0, "bandwidth"] == "unavailable" and not partial.loc[0, "available"]
+    for bad_plan, bad_raw in [(pd.concat([plan, plan]), raw), (plan, pd.concat([raw, raw])),
+                              (plan, raw.assign(context="1d")), (plan, raw.assign(model="b", against="a"))]:
+        with pytest.raises(ValueError, match="FAMILY"):
+            correct_families(bad_raw, bad_plan)
+
+
+# Saved synthetic run folders with 40 origins per station and two missing at the first one for plain TSFMs.
+def _fx_runs(tmp_path):
+    import hashlib
+    from benchmark.tasks import EXTERNAL_TASKS
+    snapshot = tmp_path / "external-2026-10-01"
+    snapshot.mkdir()
+    manifest = snapshot / MANIFEST_NAME
+    manifest.write_text(json.dumps({"snapshot_id": snapshot.name}))
+    rng = np.random.default_rng(42)
+    runs = []
+    for model in ("ag_snaive96", "chronos2", "chronos_bolt_base", "timesfm25", "tirex",
+                  "toto", "moirai2_small", "chronos2+stations"):
+        folder = tmp_path / model
+        folder.mkdir()
+        runs.append(folder)
+        days = [28] if model == "ag_snaive96" else [1, 28]
+        counts, groups = {}, []
+        for sensor in EXTERNAL_TASKS:
+            n = 38 if sensor == "DWD_MARTINRODA" and model not in ("ag_snaive96", "chronos2+stations") else 40
+            origins = pd.date_range("2026-08-06", periods=n, freq="6h")
+            counts[sensor] = {"valid": n, "evaluated": n, "contexts": {f"{d}d": {"ok": n} for d in days}}
+            for d in days:
+                values = rng.uniform(1, 2, n)
+                groups.append(pd.DataFrame({"sensor": sensor, "origin": origins, "context": f"{d}d", "status": "ok",
+                                            "scale": 1.0, "context_steps": d * 96, "MAE": values, "MASE": values,
+                                            "RMSE": values, "QL": values, "SQL": values, "COV80": 0.75}))
+        frame = pd.concat(groups, ignore_index=True)
+        pd.concat([frame.assign(horizon_steps=h) for h in REPORT_STEPS]).to_csv(folder / "metrics.csv", index=False)
+        frame[["sensor", "origin"]].drop_duplicates().assign(valid=True).to_csv(folder / "origins.csv", index=False)
+        forecasts = frame.loc[frame.index.repeat(96), ["origin", "sensor", "context", "status"]].copy()
+        forecasts["step"] = np.tile(np.arange(1, 97), len(frame))
+        forecasts.assign(**{"q0.1": 0, "q0.5": 1}).to_csv(folder / "forecasts.csv.gz", index=False,
+                                                         compression={"method": "gzip", "compresslevel": 1})
+        record = {"model": model, "run_id": model, "period": "test", "task_set": "external", "seed": 0,
+                  "settings": {}, "counts": counts, "context_days": days, "snapshot": {"id": snapshot.name,
+                  "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}}
+        (folder / "run.json").write_text(json.dumps(record))
+    return snapshot, runs
+
+
+# The CLI must emit just the complete FX family and compute all effects on paired origins.
+def test_fx_cli_pairs_and_corrects_all_stations(tmp_path, monkeypatch):
+    import hashlib
+    import sys
+    from statsmodels.stats.multitest import multipletests
+    from scripts.make_report import main
+    snapshot, runs = _fx_runs(tmp_path)
+    root = tmp_path / "reports"
+    monkeypatch.setattr(sys, "argv", ["make_report", "--fx", "--task-set", "external", "--common-origins",
+                                     "--snapshot", str(snapshot), "--runs", *map(str, runs), "--out", str(root)])
+    main()
+    folder, = root.iterdir()
+    meta = json.loads((folder / "report.json").read_text())
+    manifest = folder / "family_manifest.csv"
+    assert meta["fx"]["manifest_sha256"] == hashlib.sha256(manifest.read_bytes()).hexdigest()
+    table = pd.read_csv(folder / "families.csv")
+    keys = pd.read_csv(manifest)
+    pd.testing.assert_frame_equal(table[keys.columns], keys)
+    models = [r.name for r in runs[1:-1]]
+    pairs = [(m, "ag_snaive96", "28d") for m in models] + [("chronos2", m, "28d") for m in models[1:]]
+    pairs += [("chronos2+stations", "chronos2", c) for c in ("1d", "28d")]
+    assert len(table) == 39 and set(table.family) == {"FX"} and table.available.all()
+    assert (table.context == table.against_context).all() and (table.horizon_steps == 96).all()
+    for station in ("DWD_MARTINRODA", "DWD_SCHMUECKE", "DWD_NEUHAUS"):
+        part = table[table.sensor == station]
+        assert list(zip(part.model, part.against, part.context)) == pairs
+        full, limited = [pd.read_csv(r / "origins.csv").query("sensor == @station and valid") for r in runs[:2]]
+        assert (part.n_origins == len(limited)).all()
+        if station == "DWD_MARTINRODA":
+            assert len(limited) < len(full)
+        assert (part.lags == np.ceil(len(limited) ** (1 / 3))).all() and (part.lags_28 == 28).all()
+    assert table.MASE_difference_low_block7.notna().all()
+    for suffix in ("", "_28"):
+        adjusted = multipletests(table["pvalue" + suffix], method="holm")[1]
+        np.testing.assert_allclose(table["pvalue_holm" + suffix], adjusted, rtol=1e-10)
+    summary = (folder / "summary.md").read_text()
+    assert "Deutscher Wetterdienst" in summary and "exploratory" in summary and "solar" in summary
+
+
+# Reject conflicting modes before loading any runs.
+def test_fx_refuses_conflicting_options(monkeypatch, capsys):
+    import sys
+    from scripts.make_report import main
+    base = ["make_report", "--fx", "--snapshot", "x", "--runs", "x", "--out", "y"]
+    for args in [[], ["--task-set", "external"], ["--task-set", "external", "--common-origins",
+                 "--test", "FX", "a@28d", "b@28d"], ["--task-set", "external", "--common-origins", "--as", "a", "b"],
+                 ["--task-set", "external", "--common-origins", "--picks", "a", "b", "c"]]:
+        monkeypatch.setattr(sys, "argv", base + args)
+        with pytest.raises(SystemExit):
+            main()
+        assert "error: --fx requires" in capsys.readouterr().err
+
+
+# Even matching snapshot IDs do not authorize a different manifest or a validation-only run.
+def test_fx_rejects_bad_inputs_and_incomplete_contexts(tmp_path):
+    from benchmark.tasks import EXTERNAL_TASKS
+    snapshot, runs = _fx_runs(tmp_path)
+    def report():
+        make_report(runs, tmp_path / "out", ("ag_snaive96", 28), tasks=EXTERNAL_TASKS, common=True,
+                    snapshot_dir=snapshot, fx=True)
+    file = snapshot / MANIFEST_NAME
+    original = file.read_bytes()
+    file.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="MANIFEST"):
+        report()
+    file.write_bytes(original)
+    for directory in runs:
+        file = directory / "run.json"
+        file.write_text(json.dumps({**json.loads(file.read_text()), "period": "validation"}))
+    with pytest.raises(ValueError, match="FX REQUIRES EXTERNAL TEST RUNS"):
+        report()
+    for directory in runs:
+        file = directory / "run.json"
+        file.write_text(json.dumps({**json.loads(file.read_text()), "period": "test"}))
+    metrics = runs[1] / "metrics.csv"
+    rows = pd.read_csv(metrics)
+    rows.iloc[1:].to_csv(metrics, index=False)
+    with pytest.raises(ValueError, match="GRID"):
+        report()
+
+
+# Use the public writer so the guards run before any table can be published.
+def _fx_report(snapshot, runs, root):
+    from benchmark.tasks import EXTERNAL_TASKS
+    return make_report(runs, root, ("ag_snaive96", 28), tasks=EXTERNAL_TASKS, common=True,
+                       snapshot_dir=snapshot, fx=True)
+
+
+# Identically shifted inputs still pair perfectly. Check both the test calendar and the independent ledger.
+@pytest.mark.parametrize("shift,move_ledger", [("-28d", True), ("1h", True), ("6h", False)])
+def test_fx_refuses_origins_outside_calendar_or_ledger(tmp_path, shift, move_ledger):
+    snapshot, runs = _fx_runs(tmp_path)
+    for folder in runs:
+        for name in (["metrics.csv", "origins.csv"] if move_ledger else ["metrics.csv"]):
+            file = folder / name
+            rows = pd.read_csv(file, parse_dates=["origin"])
+            rows["origin"] += pd.Timedelta(shift)
+            rows.to_csv(file, index=False)
+    with pytest.raises(ValueError, match="FX ORIGIN"):
+        _fx_report(snapshot, runs, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+# A matching set of timestamps must not hide a duplicate ledger entry or a conflicting saved window.
+def test_fx_refuses_duplicate_ledger_and_wrong_declared_window(tmp_path):
+    snapshot, runs = _fx_runs(tmp_path)
+    ledger = runs[1] / "origins.csv"
+    original = ledger.read_bytes()
+    ledger.write_bytes(original + original.splitlines(keepends=True)[1])
+    with pytest.raises(ValueError, match="FX ORIGIN LEDGER"):
+        _fx_report(snapshot, runs, tmp_path / "out")
+    ledger.write_bytes(original)
+    path = runs[1] / "run.json"
+    record = json.loads(path.read_text())
+    record["tasks"] = {"DWD_MARTINRODA": {"test_start": "2026-07-09", "test_end": "2026-08-06"}}
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="FX ORIGIN WINDOW"):
+        _fx_report(snapshot, runs, tmp_path / "out")
+
+
+# A valid short seasonal-naive run cannot supply the fixed denominator for relative scores.
+def test_fx_requires_reference_at_28_days(tmp_path):
+    snapshot, runs = _fx_runs(tmp_path)
+    ref = runs[0]
+    record = json.loads((ref / "run.json").read_text())
+    record["context_days"] = [7]
+    for count in record["counts"].values():
+        count["contexts"]["7d"] = count["contexts"].pop("28d")
+    (ref / "run.json").write_text(json.dumps(record))
+    for name in ("metrics.csv", "forecasts.csv.gz"):
+        rows = pd.read_csv(ref / name)
+        rows["context"] = "7d"
+        if name == "metrics.csv":
+            rows["context_steps"] = 7 * 96
+        rows.to_csv(ref / name, index=False)
+    with pytest.raises(ValueError, match="FX.*ag_snaive96.*28d"):
+        _fx_report(snapshot, runs, tmp_path / "out")
+
+
+# A result from another population, snapshot or split must never affect this family's Holm positions.
+def test_planned_family_checks_the_full_statistical_identity():
+    from benchmark.report import correct_families, fx_plan
+    _, plan = fx_plan()
+    raw = plan.iloc[:1].assign(pvalue=0.0001, pvalue_28=0.0001, n_origins=48, note="")
+    for field, wrong in [("period", "validation"), ("population", "SensBee"), ("snapshot_id", "external-later")]:
+        for bad in (raw.assign(**{field: wrong}), raw.drop(columns=field)):
+            with pytest.raises(ValueError, match="FAMILY"):
+                correct_families(bad, plan)
+        with pytest.raises(ValueError, match="FAMILY"):
+            correct_families(raw, plan.drop(columns=field))
+    result = correct_families(raw, plan)
+    pd.testing.assert_frame_equal(result[plan.columns], plan)
+    assert result.available.sum() == 1 and result.loc[0, "pvalue_holm"] == pytest.approx(0.0039)
+
+
+# Derive result scope from the records. Never relabel a validation comparison from the planned test keys.
+def test_planned_family_uses_run_provenance():
+    from benchmark.report import family_tests
+    metrics, records, test = _planned_losses()
+    plan = pd.DataFrame([{**vars(test), "sensor": "X", "horizon_steps": 96, "population": "DWD",
+                          "snapshot_id": "external-2026-10-01", "period": "test"}])
+    for r in records.values():
+        r.update(task_set="external", snapshot={"id": "external-2026-10-01"}, period="validation")
+    with pytest.raises(ValueError, match="UNEXPECTED FAMILY"):
+        family_tests(metrics, records, [test], planned=plan)
+    records["a"]["period"] = "test"
+    with pytest.raises(ValueError, match="MIXED FAMILY"):
+        family_tests(metrics, records, [test], planned=plan)
+    assert not family_tests(metrics, {}, [test], planned=plan).available.any()
+
+
+# Model-specific gaps must not silently discard origins from other, complete pairs.
+def test_fx_refuses_pair_larger_than_global_intersection(tmp_path):
+    snapshot, runs = _fx_runs(tmp_path)
+    folder = runs[2]
+    for name in ("metrics.csv", "origins.csv", "forecasts.csv.gz"):
+        file = folder / name
+        rows = pd.read_csv(file, parse_dates=["origin"])
+        rows.loc[rows.origin == rows.origin.min(), "origin"] = pd.Timestamp("2026-08-20")
+        rows.to_csv(file, index=False)
+    with pytest.raises(ValueError, match="FX COMMON GRID DIFFERS FROM PAIR"):
+        _fx_report(snapshot, runs, tmp_path / "out")
+
+
+# A station missing from one run must disappear from descriptive tables but keep all planned tests.
+def test_fx_retains_missing_station_only_in_planned_comparisons(tmp_path):
+    snapshot, runs = _fx_runs(tmp_path)
+    missing = "DWD_NEUHAUS"
+    folder = runs[-1]
+    record = json.loads((folder / "run.json").read_text())
+    del record["counts"][missing]
+    (folder / "run.json").write_text(json.dumps(record))
+    for name in ("metrics.csv", "origins.csv", "forecasts.csv.gz"):
+        rows = pd.read_csv(folder / name)
+        rows[rows.sensor != missing].to_csv(folder / name, index=False)
+    report = _fx_report(snapshot, runs, tmp_path / "out")
+    assert missing not in set(pd.read_csv(report / "cells.csv").sensor)
+    table = pd.read_csv(report / "families.csv")
+    absent = table[table.sensor == missing]
+    assert len(table) == 39 and len(absent) == 13 and table.available.sum() == 26
+    assert (absent.n_origins == 0).all() and (absent.bandwidth == "unavailable").all()
+    assert not absent[["significant_holm", "significant_holm_28"]].any().any()
+    assert json.loads((report / "report.json").read_text())["fx"]["unavailable"] == 13
+
+
+# HAC depends on adjacent losses. Shuffling saved rows must not change either bandwidth's test.
+def test_fx_orders_losses_by_origin_before_dm(tmp_path):
+    snapshot, runs = _fx_runs(tmp_path)
+    ordered = _fx_report(snapshot, runs, tmp_path / "ordered")
+    for folder in runs:
+        path = folder / "metrics.csv"
+        rows = pd.read_csv(path, float_precision="round_trip")
+        rows.sample(frac=1, random_state=5).to_csv(path, index=False)
+    shuffled = _fx_report(snapshot, runs, tmp_path / "shuffled")
+    for name in ("families.csv", "dm.csv", "dm_base.csv"):
+        assert (ordered / name).read_bytes() == (shuffled / name).read_bytes()
+
+
+# Even when the loss grid is complete, the FX design excludes oracles and strided runs.
+@pytest.mark.parametrize("change", [{"origin_stride": 2}, {"covariates": {"oracle": True}}])
+def test_fx_refuses_strided_or_oracle_runs(tmp_path, change):
+    snapshot, runs = _fx_runs(tmp_path)
+    path = runs[-1] / "run.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **change}))
+    with pytest.raises(ValueError, match="INVALID FX RUN"):
+        _fx_report(snapshot, runs, tmp_path / "out")
+
+
+# A perfect comparator has no relative MASE denominator. The signed difference remains meaningful.
+def test_zero_comparator_keeps_absolute_mase_difference():
+    from benchmark.report import family_tests
+    metrics, records, test = _planned_losses()
+    metrics.loc[metrics.model == "b", "MASE"] = 0.0
+    row = family_tests(metrics, records, [test]).iloc[0]
+    assert np.isnan(row.MASE_relative_difference)
+    assert row.MASE_difference == pytest.approx(metrics.loc[metrics.model == "a", "MASE"].mean())

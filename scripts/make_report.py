@@ -9,7 +9,7 @@
 # It needs the bench venv (statsmodels for the DM tests).
 # --common-origins builds every table on the (sensor, origin) pairs that all runs evaluated.
 # Example: a model run on an origin subset, compared with the others on exactly those origins.
-# Test families (Phase 6a, frozen protocol F1-F7): the defaults that need no validation choice are always added
+# --fx uses only the fixed October DWD family on common origins. Otherwise the defaults are added
 # (benchmark.report.default_families, 28-day context); --test adds one chosen on validation, e.g. F5 or F7.
 # --snapshot gives the halls' open-slot coverage (COV80_open).
 # --task-set names the runs' tasks (benchmark/tasks.py; default october): the sensor groups and the open-slot halls.
@@ -61,7 +61,9 @@ def main() -> None:
                         help="only the (sensor, origin) pairs that every run evaluated")
     parser.add_argument("--snapshot", type=Path, help="the runs' snapshot, for the halls' open-slot coverage")
     parser.add_argument("--task-set", choices=TASK_SETS, default="october",
-                        help="the runs' task set (january needs --snapshot)")
+                        help="the runs' task set (january and external require --snapshot)")
+    parser.add_argument("--fx", action="store_true",
+                        help="only the planned October DWD test family (external, --common-origins)")
     parser.add_argument("--as", dest="aliases", nargs="+", action="append", default=[], metavar="NAME RUN",
                         help="report the following run folders as one model NAME (repeatable)")
     parser.add_argument("--picks", nargs="+", action="append", default=[], metavar="NAME PICKS_CSV RUN",
@@ -72,7 +74,9 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.task_set != "october" and args.snapshot is None:
-        parser.error(f"--task-set {args.task_set} is built from the snapshot: give --snapshot")
+        parser.error(f"--task-set {args.task_set} requires --snapshot")
+    if args.fx and (args.task_set != "external" or not args.common_origins or args.test or args.aliases or args.picks):
+        parser.error("--fx requires external and --common-origins without --test, --as or --picks")
     tasks, _ = task_set(args.task_set, args.snapshot)
     if any(len(group) < 2 for group in args.aliases):
         parser.error("--as needs a NAME and at least one run folder")
@@ -87,16 +91,18 @@ def main() -> None:
         sensors.update(picked_sensors)
         picks[name] = Path(picks_csv)
         runs += [Path(run) for run in picked]
-    records, _ = load_runs(runs, aliases, sensors)
-    run_set = next(iter(records.values()))["task_set"]  # load_runs refuses runs of different task sets
-    if run_set != args.task_set:
-        parser.error(f"the runs are of task set {run_set}, not {args.task_set}: give --task-set {run_set}")
-    families = default_families(set(records), REFERENCE, {m: b.contexts for m, b in ZERO_SHOT.items()},
-                                {m: b.contexts for m, b in LLMTIME.items()})
-    families += [FamilyTest(family, *_model_context(model), *_model_context(against))
-                 for family, model, against in args.test]
+    families = None
+    if not args.fx:
+        records, _ = load_runs(runs, aliases, sensors)
+        run_set = next(iter(records.values()))["task_set"]  # load_runs refuses runs of different task sets
+        if run_set != args.task_set:
+            parser.error(f"the runs are of task set {run_set}, not {args.task_set}: give --task-set {run_set}")
+        families = default_families(set(records), REFERENCE, {m: b.contexts for m, b in ZERO_SHOT.items()},
+                                    {m: b.contexts for m, b in LLMTIME.items()})
+        families += [FamilyTest(family, *_model_context(model), *_model_context(against))
+                     for family, model, against in args.test]
     report_dir = make_report(runs, args.out, REFERENCE, tasks=tasks, common=args.common_origins, families=families,
-                             snapshot_dir=args.snapshot, aliases=aliases, sensors=sensors, picks=picks)
+                             snapshot_dir=args.snapshot, aliases=aliases, sensors=sensors, picks=picks, fx=args.fx)
     print((report_dir / "summary.md").read_text())
     print(f"REPORT WRITTEN to {report_dir}", file=sys.stderr)
 
