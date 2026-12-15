@@ -1,5 +1,6 @@
 # Verify stored onboarding inputs using tiny runner-format fixtures, with no model weights or network.
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -9,8 +10,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from benchmark import runner, tasks
-from benchmark.models import CHRONOS2
+from benchmark import onboarding_inputs, runner, tasks
+from benchmark.models import CHRONOS2, MOIRAI2_SMALL
 from benchmark.models.mask_models import recent_mask_forecaster
 from benchmark.onboarding_inputs import _recipe, load_inputs
 from benchmark.snapshot import sha256_file, write_raw_csv
@@ -66,6 +67,152 @@ def test_combines_legacy_and_current_sources_with_hashes(inputs):
     assert set(forecasts["run_id"]) == set(metrics["run_id"]) == set(sources) == {"run1", "run2"}
     assert metrics["scale"].eq(96).all()
     assert sources["run1"]["hashes"]["metrics.csv"] == sha256_file(left / "metrics.csv")
+
+
+# Pin the complete synthetic artifact set before each corruption, independently of the loader.
+def _fingerprint(folder: Path) -> str:
+    hashes = {f.name: sha256_file(f) for f in folder.iterdir()}
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+# Bind only the synthetic copies to test fingerprints. Keep the production identities and real file hashing.
+@pytest.fixture
+def moirai_pair(inputs, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    snapshot, left, right = inputs
+    old = left.rename(left.parent / "2026-10-13T140108Z_moirai2_small")
+    new = right.rename(right.parent / "2026-12-15T031843Z_moirai2_small")
+    locks = {}
+    for folder in (old, new):
+        path = folder / "run.json"
+        record = json.loads(path.read_bytes())
+        params = dict(library="uni2ts", model_id=MOIRAI2_SMALL[0], revision=MOIRAI2_SMALL[1], point_only=False,
+                      patch=16, num_predict_token=4, max_seq_len=512, device="cpu", dtype="float32",
+                      batch_size=64, torch_threads=5, outside_declared_pins="unofficial")
+        if folder == old:
+            for key in ("task_set", "origin_stride", "trained", "pooled", "covariates"):
+                del record[key]
+        else:
+            params["no_deps_versions"] = {"uni2ts": "2.0.0", "jaxtyping": "0.2.38", "wadler_lindig": "0.1.7"}
+        record.update(run_id=folder.name, model="moirai2_small", model_params=params, model_info={"uni2ts": "2.0.0"})
+        path.write_text(json.dumps(record))
+        locks[folder.name] = _fingerprint(folder)
+    monkeypatch.setattr(onboarding_inputs, "MOIRAI_LOCKS", locks)
+    return snapshot, old, new
+
+
+# The historical source has no auxiliary version record. Its modern partner must never supply it retroactively.
+def test_moirai_legacy_provenance(moirai_pair) -> None:
+    snapshot, old, new = moirai_pair
+    before = {f: f.read_bytes() for folder in (old, new) for f in folder.iterdir()}
+    records, metrics, forecasts, sources = load_inputs([new, old], snapshot, "october")
+    assert records["moirai2_small"]["context_days"] == [1, 2]
+    assert set(metrics.run_id) == set(forecasts.run_id) == set(sources) == {old.name, new.name}
+    for folder in (old, new):
+        source = sources[folder.name]
+        raw = json.loads(before[folder / "run.json"])
+        for key in ("model_params", "model_info", "code", "context_days"):
+            assert source[key] == raw[key]
+        assert source["hashes"] == {f.name: sha256_file(f) for f in folder.iterdir()}
+    note = sources[old.name]["comparison_exception"]
+    assert note["partner"] == new.name and note["missing"] == "model_params.no_deps_versions"
+    assert note["unverified_versions"] == ["jaxtyping", "wadler_lindig"]
+    assert "validation smoke" in note["evidence"] and note["outside_declared_pins"] is True
+    assert json.loads(json.dumps(sources, sort_keys=True, allow_nan=False)) == sources
+    assert "comparison_exception" not in sources[new.name]
+    assert load_inputs([old, new], snapshot, "october")[3] == sources
+    assert "comparison_exception" not in load_inputs([old], snapshot, "october")[3][old.name]
+    assert all(f.read_bytes() == data for f, data in before.items())
+    # Sorting paths must also work when the new source is encountered first.
+    moved = shutil.copytree(new, new.parent / "0" / new.name)
+    assert load_inputs([old, moved], snapshot, "october")[3] == sources
+
+
+# Even equivalent decoded data and an updated self-reported forecast digest cannot replace the approved bytes.
+@pytest.mark.parametrize("index", [1, 2])
+@pytest.mark.parametrize("filename", ["run.json", "metrics.csv", "origins.csv", "forecasts.csv.gz"])
+def test_moirai_file_locks(moirai_pair, index: int, filename: str) -> None:
+    snapshot, old, new = moirai_pair
+    folder = moirai_pair[index]
+    path = folder / filename
+    if filename == "forecasts.csv.gz":
+        data = bytearray(path.read_bytes())
+        data[4] ^= 1  # Change the gzip timestamp without changing any forecast.
+        path.write_bytes(data)
+        meta = folder / "run.json"
+        record = json.loads(meta.read_bytes())
+        record["forecasts_sha256"] = sha256_file(path)
+        meta.write_text(json.dumps(record))
+    else:
+        path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="MOIRAI SOURCE LOCK"):
+        load_inputs([old, new], snapshot, "october")
+
+
+# A clean replacement with the same settings still has no authorization to supply the missing provenance.
+@pytest.mark.parametrize("replace_old", [True, False])
+def test_moirai_replacement_partner(moirai_pair, replace_old: bool) -> None:
+    snapshot, old, new = moirai_pair
+    replaced, kept = (old, new) if replace_old else (new, old)
+    other = replaced.rename(replaced.parent / "replacement")
+    path = other / "run.json"
+    record = json.loads(path.read_bytes())
+    if replace_old:
+        record["model_params"] = json.loads((new / "run.json").read_bytes())["model_params"]
+    path.write_text(json.dumps({**record, "run_id": other.name}))
+    with pytest.raises(ValueError, match="UNAPPROVED MOIRAI PARTNER"):
+        load_inputs([kept, other], snapshot, "october")
+
+
+# Keep scope checks independent of the dataset and recipe checks in the outer loader.
+@pytest.mark.parametrize("population,model", [("external", "moirai2_small"), ("january", "moirai2_small"),
+                                              ("october", "chronos2")])
+def test_moirai_lock_scope(moirai_pair, population: str, model: str) -> None:
+    _, old, _ = moirai_pair
+    record = json.loads((old / "run.json").read_bytes())
+    record["model"] = model
+    hashes = {f.name: sha256_file(f) for f in old.iterdir()}
+    with pytest.raises(ValueError, match="MOIRAI SOURCE LOCK"):
+        onboarding_inputs._check_moirai_lock(record, population, hashes)
+
+
+# Re-pin intentionally invalid synthetic metadata to prove that a digest alone never establishes compatibility.
+@pytest.mark.parametrize("case,error", [
+    ("missing", "DEPENDENCY"), ("extra", "DEPENDENCY"), ("partial", "DEPENDENCY"), ("changed", "DEPENDENCY"),
+    ("backfill", "DEPENDENCY"), ("uni2ts", "DEPENDENCY"), ("batch_size", "INCOMPATIBLE"),
+    ("torch_threads", "INCOMPATIBLE"), ("other", "INCOMPATIBLE"), ("overlap", "OVERLAPPING"),
+    ("revision", "PIN"), ("dtype", "FORECAST PARAMETERS"), ("dirty", "CLEAN COMMIT"),
+])
+def test_moirai_settings_guards(moirai_pair, case: str, error: str) -> None:
+    snapshot, old, new = moirai_pair
+    folder = old if case in ("backfill", "uni2ts") else new
+    path = folder / "run.json"
+    record = json.loads(path.read_bytes())
+    params = record["model_params"]
+    if case == "missing":
+        del params["no_deps_versions"]
+    elif case == "extra":
+        params["no_deps_versions"]["other"] = "1"
+    elif case == "partial":
+        del params["no_deps_versions"]["jaxtyping"]
+    elif case == "changed":
+        params["no_deps_versions"]["wadler_lindig"] = "0.1.8"
+    elif case == "backfill":
+        params["no_deps_versions"] = json.loads((new / "run.json").read_bytes())["model_params"]["no_deps_versions"]
+    elif case == "uni2ts":
+        record["model_info"]["uni2ts"] = "2.0.1"
+    elif case == "overlap":
+        record = json.loads((old / "run.json").read_bytes())
+        record.update(run_id=new.name, model_params=params)
+        for name in ("origins.csv", "metrics.csv", "forecasts.csv.gz"):
+            shutil.copyfile(old / name, new / name)
+    elif case == "dirty":
+        record["code"]["dirty"] = True
+    else:
+        params[case] = {"revision": "b" * 40, "dtype": "float64"}.get(case, 1)
+    path.write_text(json.dumps(record))
+    onboarding_inputs.MOIRAI_LOCKS[folder.name] = _fingerprint(folder)
+    with pytest.raises(ValueError, match=error):
+        load_inputs([old, new], snapshot, "october")
 
 
 # A directory supplied twice and a separate run covering the same context are different provenance errors.

@@ -2,6 +2,7 @@
 # Only the three deciles used downstream survive the check. No models are built or loaded.
 
 import gzip
+import hashlib
 import json
 import logging
 import re
@@ -42,6 +43,16 @@ SETTINGS = {
 }
 COMPARATORS = {"ag_naive": ("Naive", None), "ag_snaive96": ("SeasonalNaive", tasks.SEASON),
                "ag_snaive672": ("SeasonalNaive", 7 * tasks.SEASON), "ag_savg672": ("SeasonalAverage", 7 * tasks.SEASON)}
+
+# SHA-256 of the compact sorted JSON file-to-digest map for each approved October source.
+# The run.json digest binds the clean commit, snapshot, context list and complete original settings.
+MOIRAI_LEGACY = "2026-10-13T140108Z_moirai2_small"
+MOIRAI_GRID = "2026-12-15T031843Z_moirai2_small"
+MOIRAI_LOCKS = {
+    MOIRAI_LEGACY: "d7cea083ffcb1c62c7b2996a871b368ea5fa91f3a8cb871b0fb2fe1d87730542",
+    MOIRAI_GRID: "7bd4823a2a18446d3153adc289ca2ab7c591136dc3b98232b9292dc923ff6c63",
+}
+MOIRAI_VERSIONS = {"uni2ts": "2.0.0", "jaxtyping": "0.2.38", "wadler_lindig": "0.1.7"}
 
 
 # Check recipe identity independently of other runs (including recipes supplied in just one directory).
@@ -287,6 +298,37 @@ def _read(directory: Path, record: dict, roster: dict, series: dict) -> tuple[pd
             forecasts.loc[forecasts.sensor != "PARKPLATZ_EAZ", columns].assign(**ids))
 
 
+# Authenticate each source separately, including when both records appear to have identical settings.
+def _check_moirai_lock(record: dict, task_set: str, hashes: dict) -> None:
+    run_id = record["run_id"]
+    if run_id not in (MOIRAI_LEGACY, MOIRAI_GRID):
+        return
+    data = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
+    if (task_set != "october" or record["model"] != "moirai2_small"
+            or hashlib.sha256(data).hexdigest() != MOIRAI_LOCKS[run_id]):
+        raise ValueError("MOIRAI SOURCE LOCK MISMATCH")
+    params = record["model_params"]
+    if (record["model_info"]["uni2ts"] != MOIRAI_VERSIONS["uni2ts"]
+            or (run_id == MOIRAI_LEGACY and "no_deps_versions" in params)
+            or (run_id == MOIRAI_GRID and params.get("no_deps_versions") != MOIRAI_VERSIONS)):
+        raise ValueError("INVALID MOIRAI DEPENDENCY RECORD")
+
+
+# Compare copies only. Never attribute the later environment's versions to the earlier run.
+def _check_settings(merged: dict, spec: dict, run_id: str) -> bool:
+    ids = {*merged["sources"], run_id}
+    exception = len(ids) > 1 and not ids.isdisjoint(MOIRAI_LOCKS)
+    if exception:
+        if ids != {MOIRAI_LEGACY, MOIRAI_GRID}:
+            raise ValueError("UNAPPROVED MOIRAI PARTNER")
+        merged, spec = merged.copy(), spec.copy()
+        modern = spec if run_id == MOIRAI_GRID else merged
+        modern["model_params"] = {k: v for k, v in modern["model_params"].items() if k != "no_deps_versions"}
+    if any(merged[k] != v for k, v in spec.items()):
+        raise ValueError("INCOMPATIBLE MODEL SETTINGS")
+    return exception
+
+
 # Merge by explicit provenance. The source ledger retains the original windows, environments and exclusions.
 def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str) -> tuple[dict, pd.DataFrame, pd.DataFrame, dict]:
     if not run_dirs:
@@ -304,24 +346,26 @@ def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str) -> tuple[di
     records, sources, metrics, forecasts = {}, {}, [], []
     for directory in sorted(run_dirs):
         try:
-            record = json.loads((directory / "run.json").read_text())
+            raw_record = (directory / "run.json").read_bytes()
+            record = json.loads(raw_record)
             run_id, model = record["run_id"], record["model"]
             if run_id in sources:
                 raise ValueError("DUPLICATE RUN ID")
             if run_id != directory.name:
                 raise ValueError("RUN ID MISMATCH")
             _metadata(record, identity, task_set, roster)
+            hashes = {"run.json": hashlib.sha256(raw_record).hexdigest()}
+            hashes.update({f: sha256_file(directory / f) for f in ("metrics.csv", "origins.csv", "forecasts.csv.gz")})
+            if hashes["forecasts.csv.gz"] != record["forecasts_sha256"]:
+                raise ValueError("FORECAST HASH MISMATCH")
+            _check_moirai_lock(record, task_set, hashes)
             spec = {k: record.get(k) for k in ("model", "model_params", "covariates", "seed")}
             merged = records.setdefault(model, {**spec, "context_days": [], "sources": [], "empty_cells": {}})
-            if any(merged[k] != v for k, v in spec.items()):
-                raise ValueError("INCOMPATIBLE MODEL SETTINGS")
+            exception = _check_settings(merged, spec, run_id)
             if set(merged["context_days"]).intersection(record["context_days"]):
                 raise ValueError("OVERLAPPING CONTEXTS")
             merged["context_days"] = sorted(merged["context_days"] + record["context_days"])
             merged["sources"].append(run_id)
-            hashes = {f: sha256_file(directory / f) for f in ("run.json", "metrics.csv", "origins.csv", "forecasts.csv.gz")}
-            if hashes["forecasts.csv.gz"] != record["forecasts_sha256"]:
-                raise ValueError("FORECAST HASH MISMATCH")
             _verify_covariates(record, roster, raw, series, task_set)
             merged["empty_cells"].update({(s, f"{d}d"): run_id for s, c in record["counts"].items()
                                           if c["valid"] == 0 and not roster[s].secondary for d in record["context_days"]})
@@ -334,6 +378,13 @@ def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str) -> tuple[di
                                    validity_context_days=list(tasks.validity_context_days(record["context_days"])),
                                    counts={s: {k: v for k, v in c.items() if k != "covariates"}
                                            for s, c in record["counts"].items()})
+            if exception:
+                sources[MOIRAI_LEGACY]["comparison_exception"] = {
+                    "partner": MOIRAI_GRID, "missing": "model_params.no_deps_versions",
+                    "unverified_versions": ["jaxtyping", "wadler_lindig"], "outside_declared_pins": True,
+                    "evidence": "Original requirements-moirai.txt pins and matching validation smoke forecast hashes. "
+                                "The original run recorded uni2ts only. Auxiliary versions were not imputed.",
+                }
         except (KeyError, AttributeError, TypeError, ValueError, OSError) as exc:
             raise ValueError(f"INVALID RUN {directory.name}: {exc}") from exc
     logger.info("VERIFIED %d RUNS FOR %s", len(sources), task_set)
