@@ -242,6 +242,23 @@ def _fit_pooled(trainer: Trainer, kind: str, tasks: dict[str, SensorTask], frame
     return forecaster, {**record, "pooled_sensors": sorted(group)}
 
 
+SHORT_TARGET_DAYS = (1, 2, 3, 4, 5, 7, 10, 14)
+
+
+# The CLI and direct runs use the same station scope, recipe and recorded identity.
+def short_target_recipe(days: int, contexts: Optional[tuple[Optional[int], ...]], tasks: dict[str, SensorTask],
+                        task_set: str, covariates: Optional[str]) -> tuple[str, dict]:
+    if type(days) is not int or days not in SHORT_TARGET_DAYS or contexts != (28,):
+        raise ValueError(f"SHORT TARGET NEEDS ONE OF {SHORT_TARGET_DAYS} DAYS AND A SINGLE 28-DAY CONTEXT")
+    if covariates not in (None, "sun", "stations"):
+        raise ValueError("SHORT TARGET ALLOWS ONLY SUN, STATIONS OR NO COVARIATES")
+    stations = set_stations(task_set)
+    if not tasks or any(sensor not in stations or task.kind != "regular" for sensor, task in tasks.items()):
+        raise ValueError("SHORT TARGET NEEDS WEATHER STATIONS FROM THE SELECTED TASK SET")
+    name = f"chronos2_new{days}" + (f"+{covariates}" if covariates else "")
+    return name, {"base_model": "chronos2", "target_days": days, "target_masking": "mask_before_ffill_keep_grid"}
+
+
 # Runs a forecaster (or, for a trained model, a trainer: see the header) over the given tasks (default: all TASKS)
 # for one period and context lengths (days; None = all history before the origin).
 # The results go to out_root/<run_id>. run_id defaults to "<UTC start time>_<model>".
@@ -252,17 +269,28 @@ def _fit_pooled(trainer: Trainer, kind: str, tasks: dict[str, SensorTask], frame
 # pooled: one fit per sensor kind (see the header); needs a trainer, no covariates, and at least 2 sensors per kind.
 # task_set: the name of the task set the tasks come from (tasks.TASK_SETS), recorded so a report can't mix sets.
 # Raises FileExistsError if that folder exists. Returns the run folder.
+# target_days limits the input before filling. Eligibility, scales and covariate grids keep the full history.
 def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_root: Path,
         tasks: Optional[dict[str, SensorTask]] = None, period: str = "test",
         context_days: tuple[Optional[int], ...] = CONTEXT_DAYS, seed: int = 0, run_id: Optional[str] = None,
         model_params: Optional[dict] = None, model_info: Optional[dict] = None, trainer: Optional[Trainer] = None,
         origin_stride: int = 1, covariates: Optional[str] = None, pooled: bool = False,
-        task_set: str = "october") -> Path:
+        task_set: str = "october", target_days: Optional[int] = None) -> Path:
     if (forecaster is None) == (trainer is None):
         raise ValueError("GIVE EITHER A FORECASTER OR A TRAINER")
     if origin_stride < 1:
         raise ValueError(f"ORIGIN STRIDE {origin_stride} MUST BE AT LEAST 1")
     tasks = TASKS if tasks is None else tasks
+    params = model_params or {}
+    if target_days is not None:
+        name, required = short_target_recipe(target_days, context_days, tasks, task_set, covariates)
+        if trainer is not None or pooled or {"band_factor", "threshold"} & params.keys():
+            raise ValueError("SHORT TARGET EXCLUDES TRAINING, POOLING, WIDENING AND MASKING")
+        if (model != name or type(params.get("target_days")) is not int
+                or any(params.get(k) != v for k, v in required.items())):
+            raise ValueError(f"SHORT TARGET NEEDS MODEL {name} AND PARAMETERS {required}")
+    elif model.startswith("chronos2_new") or {"target_days", "target_masking"} & params.keys():
+        raise ValueError("SHORT TARGET IDENTITY REQUIRES TARGET DAYS")
     if pooled:
         kinds = [task.kind for task in tasks.values()]
         alone = sorted({kind for kind in kinds if kinds.count(kind) < 2})
@@ -316,8 +344,8 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
                 None if frame is None else cov.training_covariates(frame, kinds, start, series, task))
         for days in context_days:
             label = "all" if days is None else f"{days}d"
-            contexts = [context_window(series, origin, None if days is None else days * BUCKETS_PER_DAY)
-                        for origin in origins]
+            steps = None if days is None else days * BUCKETS_PER_DAY
+            contexts = [context_window(series, origin, steps, target_days=target_days) for origin in origins]
             windows = None if frame is None else [cov.covariate_window(frame, kinds, origin, context.index)
                                                   for origin, context in zip(origins, contexts)]
             if sensor_forecaster is not None and origins:

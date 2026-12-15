@@ -201,7 +201,15 @@ def origin_table(series: pd.Series, task: SensorTask, period: str,
 
 # The context of one origin: the last `steps` buckets of the series strictly before the origin, forward-filled
 # (everything when steps is None). The series is cut at the origin before filling, so nothing at or after it can enter.
-def context_window(series: pd.Series, origin: pd.Timestamp, steps: Optional[int]) -> pd.Series:
+# A simulated new station keeps the entire grid for its neighbours. Only the visible suffix can supply fill values.
+def context_window(series: pd.Series, origin: pd.Timestamp, steps: Optional[int], *,
+                   target_days: Optional[int] = None) -> pd.Series:
+    if target_days is not None:
+        visible = target_days * BUCKETS_PER_DAY
+        if steps is None or not 0 < visible < steps:
+            raise ValueError("SHORT TARGET NEEDS A LONGER FIXED CONTEXT")
+        grid = pd.date_range(end=origin - STEP, periods=steps, freq=BUCKET_FREQ)
+        return series.reindex(grid[-visible:]).ffill().reindex(grid)
     past = series.loc[: origin - STEP].ffill().dropna()
     return past if steps is None else past.iloc[-steps:]
 

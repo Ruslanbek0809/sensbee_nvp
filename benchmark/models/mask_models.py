@@ -21,6 +21,7 @@ from benchmark.covariates import open_share, series_open_profile
 from benchmark.tasks import STEP
 
 logger = logging.getLogger(__name__)
+RECENT_PROFILE = "share of the context's days with visitors > 0 per Berlin weekday and slot"
 
 
 # Wraps a base builder (→ forecaster, parameters) into a masked forecaster that needs the covariate windows of a set
@@ -67,6 +68,6 @@ def recent_mask_forecaster(base_build: Callable, threshold: float, base_model: s
         return quantiles, list(status)
 
     return forecast, {"base": base_params, "rule": "every quantile = 0 where open_share < threshold",
-                      "profile": "share of the context's days with visitors > 0 per Berlin weekday and slot",
+                      "profile": RECENT_PROFILE,
                       "threshold": threshold, "point_only": bool(base_params.get("point_only", False)),
                       "base_model": base_model}

@@ -135,3 +135,23 @@ def test_future_covariates_are_used_and_a_past_only_future_is_not(chronos2, make
     print(f"MAX |BASE - OTHER KNOWN FUTURE| = {np.abs(base - other).max():.3g}")
     assert np.abs(base - other).max() > 1e-3
     np.testing.assert_array_equal(ignored, base)
+
+
+# Cached weights only. The first visible slot is missing, so filling from the hidden prefix would change the forecast.
+def test_short_target_forecast_ignores_hidden_history(chronos2, make_contexts):
+    from benchmark.models.chronos_models import short_target_forecaster
+    from benchmark.tasks import context_window
+
+    forecast = short_target_forecaster(chronos2[0], 2)
+    original = make_contexts(1, 28)[0]
+    original.iloc[-192] = np.nan
+    altered = original.copy()
+    altered.iloc[:-192] += 500
+    origin = original.index[-1] + pd.Timedelta("15min")
+    predictions = []
+    for series in (original, altered):
+        context = context_window(series, origin, 28 * 96, target_days=2)
+        values, status = forecast([context], HORIZON, QUANTILE_LEVELS, 0)
+        assert status == ["ok"] and np.isfinite(values).all()
+        predictions.append(values)
+    np.testing.assert_array_equal(*predictions)

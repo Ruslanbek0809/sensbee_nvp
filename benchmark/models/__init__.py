@@ -54,7 +54,7 @@ PACKAGES = ("autogluon.timeseries", "statsforecast", "statsmodels", "scipy", "to
 
 # One baseline.
 # - build(): returns (forecaster, parameters), or (trainer, parameters) when trained.
-# - contexts: the allowed context lengths in days.
+# - contexts: default lengths in days. extra_contexts are allowed only by explicit request.
 # - weights: for a zero-shot model, (model id, revision, weight file name) in the Hugging Face cache.
 # - trained: build() returns a trainer, which the runner fits per sensor.
 # - covariate_kinds: the covariate kinds (benchmark/covariates.py) its forecaster or trainer accepts, none by default.
@@ -68,6 +68,7 @@ class Baseline:
     trained: bool = False
     covariate_kinds: tuple[str, ...] = ()
     covariate_groups: tuple[str, ...] = ()
+    extra_contexts: tuple[int, ...] = ()
 
 
 # AutoGluon SeasonalNaive uses its seasonal branch only when the context has more than m + 1 steps.
@@ -99,22 +100,30 @@ BASELINES: dict[str, Baseline] = {
 # Its forecaster factory is built with that pin, and the cache check in its tests looks for the weight file at the
 # same pin.
 def _zero_shot(factory: Callable, pin: tuple[str, str], contexts: tuple[int, ...],
-               weight_file: str = "model.safetensors", covariate_kinds: tuple[str, ...] = ()) -> Baseline:
-    return Baseline(lambda: factory(*pin), contexts, (*pin, weight_file), covariate_kinds=covariate_kinds)
+               weight_file: str = "model.safetensors", covariate_kinds: tuple[str, ...] = (),
+               extra_contexts: tuple[int, ...] = ()) -> Baseline:
+    return Baseline(lambda: factory(*pin), contexts, (*pin, weight_file), covariate_kinds=covariate_kinds,
+                    extra_contexts=extra_contexts)
 
 
+ONBOARDING_CONTEXTS = (3, 4, 5, 10)
 ZERO_SHOT: dict[str, Baseline] = {
-    "chronos2": _zero_shot(chronos2_forecaster, CHRONOS2, (1, 2, 7, 14, 28, 56, 85), covariate_kinds=COVARIATE_KINDS),
+    "chronos2": _zero_shot(chronos2_forecaster, CHRONOS2, (1, 2, 7, 14, 28, 56, 85), covariate_kinds=COVARIATE_KINDS,
+                           extra_contexts=ONBOARDING_CONTEXTS),
     # Chronos-Bolt reads at most 2,048 steps, so the model cuts its 28-day context to the last 21.3 days.
-    "chronos_bolt_base": _zero_shot(chronos_bolt_forecaster, CHRONOS_BOLT_BASE, (1, 2, 7, 14, 28)),
+    "chronos_bolt_base": _zero_shot(chronos_bolt_forecaster, CHRONOS_BOLT_BASE, (1, 2, 7, 14, 28),
+                                    extra_contexts=ONBOARDING_CONTEXTS),
     # TimesFM 2.5 reads up to 16,256 steps next to its 128-step output block, so 169 days (16,224 steps) is its longest.
-    "timesfm25": _zero_shot(timesfm25_forecaster, TIMESFM25, (1, 2, 7, 14, 28, 56, 85, 169)),
+    "timesfm25": _zero_shot(timesfm25_forecaster, TIMESFM25, (1, 2, 7, 14, 28, 56, 85, 169),
+                            extra_contexts=ONBOARDING_CONTEXTS),
     # TiRex reads at most 2,048 steps, so the model cuts its 28-day context to the last 21.3 days.
-    "tirex": _zero_shot(tirex_forecaster, TIREX, (1, 2, 7, 14, 28), "model.ckpt"),
+    "tirex": _zero_shot(tirex_forecaster, TIREX, (1, 2, 7, 14, 28), "model.ckpt",
+                        extra_contexts=ONBOARDING_CONTEXTS),
     # Toto reads the last 4,096 steps (AutoGluon's default), more than the 2,688 of 28 days; it samples 256 paths.
     "toto": _zero_shot(toto_forecaster, TOTO, (1, 2, 7, 14, 28)),
     # Moirai-2 reads up to 512 tokens of 16 steps, more than 28 days need; it runs only in venv-moirai (uni2ts).
-    "moirai2_small": _zero_shot(moirai2_forecaster, MOIRAI2_SMALL, (1, 2, 7, 14, 28)),
+    "moirai2_small": _zero_shot(moirai2_forecaster, MOIRAI2_SMALL, (1, 2, 7, 14, 28),
+                                extra_contexts=ONBOARDING_CONTEXTS),
 }
 
 
@@ -179,8 +188,7 @@ LLMTIME: dict[str, Baseline] = {
 
 # "0 when closed" baselines (Phase 4, RQ2): a values-only base with every quantile set to 0 where the learned opening
 # profile is below a threshold. build(threshold) → (forecaster, parameters).
-# They run only with a covariate set that has "open_share" (cal_open), on the halls, at the base's contexts
-# (Chronos-2 at 28 days only, the headline context).
+# They run only with a covariate set that has "open_share" (cal_open), on the halls, with a 28-day default for Chronos-2.
 # mask0_chronos2_recent (Phase 5, D5-2) takes the profile from each 28-day context instead, which is the rule the
 # service applies. It needs no covariate set.
 MASKED: dict[str, Baseline] = {
@@ -189,7 +197,7 @@ MASKED: dict[str, Baseline] = {
                                 (14, 28), covariate_kinds=("known",), covariate_groups=("open",)),
     "mask0_chronos2": Baseline(lambda threshold: mask_forecaster(ZERO_SHOT["chronos2"].build, threshold, "chronos2"),
                                (28,), ZERO_SHOT["chronos2"].weights, covariate_kinds=("known",),
-                               covariate_groups=("open",)),
+                               covariate_groups=("open",), extra_contexts=(1, 2, 3, 4, 5, 7, 10, 14)),
     "mask0_chronos2_recent": Baseline(lambda threshold: recent_mask_forecaster(ZERO_SHOT["chronos2"].build, threshold,
                                                                                "chronos2"),
                                       (28,), ZERO_SHOT["chronos2"].weights),

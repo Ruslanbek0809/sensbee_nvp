@@ -70,3 +70,44 @@ def test_seasonal_average_672_is_the_mean_of_the_last_four_same_weekday_slots(ma
     np.testing.assert_allclose(quantiles[0], np.repeat(weeks.mean(axis=0)[:, None], len(QUANTILE_LEVELS), 1),
                                rtol=1e-12, atol=1e-12)
     assert np.abs(np.median(weeks, axis=0) - weeks.mean(axis=0)).max() > 0.1  # the mean, not the median, is checked
+
+
+# Exercise the harness selection without constructing any of the pinned models.
+def test_onboarding_contexts_require_explicit_selection(monkeypatch):
+    from dataclasses import replace
+    import sys
+    from unittest.mock import patch
+
+    from scripts import run_harness as cli
+
+    extra = (3, 4, 5, 10)
+    short = (1, 2, 3, 4, 5, 7, 10, 14)
+    expected = {name: extra for name in ("chronos2", "chronos_bolt_base", "timesfm25", "tirex", "moirai2_small")}
+    expected["mask0_chronos2"] = short
+    defaults = {
+        "chronos2": (1, 2, 7, 14, 28, 56, 85),
+        "chronos_bolt_base": (1, 2, 7, 14, 28),
+        "timesfm25": (1, 2, 7, 14, 28, 56, 85, 169),
+        "tirex": (1, 2, 7, 14, 28),
+        "moirai2_small": (1, 2, 7, 14, 28),
+        "mask0_chronos2": (28,),
+    }
+    assert defaults.keys() <= (cli.ZERO_SHOT.keys() | cli.MASKED.keys())
+    for registry in (cli.ZERO_SHOT, cli.MASKED, cli.BASELINES, cli.TRAINED, cli.TUNED, cli.FINETUNED, cli.LLMTIME):
+        for name, spec in registry.items():
+            assert spec.extra_contexts == expected.get(name, ())
+            if name not in expected:
+                continue
+            assert set(spec.contexts).isdisjoint(spec.extra_contexts)
+            monkeypatch.setitem(registry, name, replace(spec, build=lambda *args: (object(), {})))
+            argv = ["run_harness", "--snapshot", ".", "--out", ".", "--model", name]
+            if name in cli.MASKED:
+                argv += ["--mask-threshold", "0.3", "--covariates", "cal_open", "--sensors", "EISHALLE"]
+            with patch.object(cli, "run", autospec=True) as run, patch.object(cli, "summarize", autospec=True):
+                monkeypatch.setattr(sys, "argv", argv)
+                cli.main()
+                assert run.call_args.kwargs["context_days"] == defaults[name]
+                requested = (28, *expected[name])
+                monkeypatch.setattr(sys, "argv", [*argv, "--contexts", *map(str, requested)])
+                cli.main()
+                assert run.call_args.kwargs["context_days"] == requested

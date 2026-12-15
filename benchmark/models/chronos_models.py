@@ -29,12 +29,35 @@
 # It is deterministic, so the seed is unused too.
 
 import logging
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
 
+from benchmark.snapshot import BUCKETS_PER_DAY
+
 logger = logging.getLogger(__name__)
+
+
+# The runner already bounds the fill. Mask copies here too so only the visible target reaches the pipeline.
+def short_target_forecaster(forecaster: Callable, days: int) -> Callable:
+    visible = days * BUCKETS_PER_DAY
+
+    # Keep each target on its original grid, aligned with its complete covariate window.
+    def forecast(contexts: list[pd.Series], horizon: int, levels: tuple[float, ...], seed: int,
+                 covariates: Optional[list[pd.DataFrame]] = None) -> tuple[np.ndarray, list[str]]:
+        masked = []
+        for context in contexts:
+            if not 0 < visible < len(context):
+                raise ValueError("SHORT TARGET NEEDS A LONGER CONTEXT")
+            target = context.copy()
+            target.iloc[:-visible] = np.nan
+            masked.append(target)
+        if covariates is None:
+            return forecaster(masked, horizon, levels, seed)
+        return forecaster(masked, horizon, levels, seed, covariates=covariates)
+
+    return forecast
 
 
 # One Chronos-2 dict input: the context as target, every covariate column over the context as past covariates, and

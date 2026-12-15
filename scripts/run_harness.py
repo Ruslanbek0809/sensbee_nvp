@@ -19,7 +19,9 @@
 #   Fine-tuned Chronos-2 (Phase 6a, 6a.7) is "chronos2_ft_tuned_<config>"; --pooled fits one model per sensor kind.
 # - LLMTime with a local LLM. Needs the bench venv and the weights.
 #
-# A model runs on its own allowed context lengths unless --contexts picks some of them.
+# A model runs on its default lengths unless --contexts explicitly selects default or extra lengths.
+# --target-days simulates a new weather station with Chronos-2 on a 28-day grid. Only its target history
+# is shortened, before any filling. The default sensors in this mode are the task set's weather stations.
 # --origin-stride k evaluates every k-th valid origin.
 # There is no network access. The run reads only the snapshot. Set HF_HUB_OFFLINE=1 so model weights come only from
 # the local cache.
@@ -67,7 +69,8 @@ from benchmark.metrics import METRICS  # noqa: E402
 from benchmark.models import (  # noqa: E402
     BASELINES, FINETUNED, LLMTIME, MASKED, TRAINED, TUNED, ZERO_SHOT, library_versions,
 )
-from benchmark.runner import CHECK_FORECASTERS, run  # noqa: E402
+from benchmark.models.chronos_models import short_target_forecaster  # noqa: E402
+from benchmark.runner import CHECK_FORECASTERS, SHORT_TARGET_DAYS, run, short_target_recipe  # noqa: E402
 from benchmark.snapshot import load_snapshot  # noqa: E402
 from benchmark.tasks import (  # noqa: E402
     CONTEXT_DAYS, TASK_SETS, SensorTask, origin_table, target_series, task_set, validity_context_days,
@@ -133,7 +136,9 @@ def main() -> None:
     parser.add_argument("--period", choices=["test", "validation"], default="test")
     parser.add_argument("--contexts", nargs="+",
                         help="context lengths in days, or 'all' for the whole history before each origin "
-                             "(default: all of CONTEXT_DAYS, or a model's allowed lengths)")
+                             "(default: all of CONTEXT_DAYS, or a model's default lengths)")
+    parser.add_argument("--target-days", type=int, choices=SHORT_TARGET_DAYS,
+                        help="visible target history for weather stations (--model chronos2 --contexts 28)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--origin-stride", type=int, default=1, help="evaluate every k-th valid origin (default 1)")
     parser.add_argument("--covariates", choices=list(COVARIATE_SETS),
@@ -146,6 +151,17 @@ def main() -> None:
                         help="trained models: one fit per sensor kind on all its sensors' data (run name + '_pooled')")
     args = parser.parse_args()
     requested = None if args.contexts is None else tuple(None if c == "all" else int(c) for c in args.contexts)
+    models = {**BASELINES, **ZERO_SHOT, **TRAINED, **TUNED, **FINETUNED, **LLMTIME, **MASKED}
+    if args.target_days is not None:
+        if args.model != "chronos2":
+            parser.error("--target-days requires --model chronos2")
+        if args.pooled or args.band_factor is not None or args.mask_threshold is not None:
+            parser.error("--target-days excludes pooling, widening and masking")
+    if args.model in models and requested is not None:
+        baseline = models[args.model]
+        allowed = baseline.contexts + baseline.extra_contexts
+        if not set(requested) <= set(allowed):
+            parser.error(f"{args.model} runs only on contexts {sorted(allowed)} (days)")
     tasks, notes = task_set(args.task_set, args.snapshot)
     if notes:
         print(json.dumps(notes, indent=2), file=sys.stderr)
@@ -153,7 +169,15 @@ def main() -> None:
     missing = [sensor for sensor in sensors if sensor not in tasks]
     if missing:
         parser.error(f"{missing} are not in the {args.task_set} task set (notes: {[notes.get(s) for s in missing]})")
+    if args.target_days is not None and args.sensors is None:
+        sensors = [sensor for sensor in sensors if tasks[sensor].kind == "regular"]
     tasks = {sensor: tasks[sensor] for sensor in sensors}
+    name = args.model
+    if args.target_days is not None:
+        try:
+            name, short_params = short_target_recipe(args.target_days, requested, tasks, args.task_set, args.covariates)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.dry_run:
         print(dry_run(args.snapshot, tasks, args.period, requested or ()).to_string(index=False))
@@ -161,8 +185,6 @@ def main() -> None:
     if args.out is None or args.model is None:
         parser.error("--out and --model are required unless --dry-run")
     model_info, forecaster, trainer = {}, None, None
-    models = {**BASELINES, **ZERO_SHOT, **TRAINED, **TUNED, **FINETUNED, **LLMTIME, **MASKED}
-    name = args.model
     if (args.model in MASKED) != (args.mask_threshold is not None):
         parser.error("--mask-threshold goes with a MASKED model, and every MASKED model needs it")
     if args.model in MASKED:
@@ -177,13 +199,15 @@ def main() -> None:
         if not set(spec.column_kinds) <= set(accepted):
             parser.error(f"{args.model} accepts covariate kinds {list(accepted)}, the set {args.covariates} needs "
                          f"{list(spec.column_kinds)}")
-        name = f"{name}+{args.covariates}"
+        if args.target_days is None:
+            name = f"{name}+{args.covariates}"
     if args.model in models:
         baseline = models[args.model]
         contexts = baseline.contexts if requested is None else requested
-        if not set(contexts) <= set(baseline.contexts):
-            parser.error(f"{args.model} runs only on contexts {list(baseline.contexts)} (days)")
         built, params = baseline.build(args.mask_threshold) if args.model in MASKED else baseline.build()
+        if args.target_days is not None:
+            built = short_target_forecaster(built, args.target_days)
+            params = {**params, **short_params}
         if baseline.trained:
             trainer = built
         else:
@@ -206,7 +230,8 @@ def main() -> None:
     run_dir = run(forecaster, name, args.snapshot, args.out, tasks=tasks,
                   period=args.period, context_days=contexts, seed=args.seed, model_params=params,
                   model_info=model_info, trainer=trainer, origin_stride=args.origin_stride,
-                  covariates=args.covariates, pooled=args.pooled, task_set=args.task_set)
+                  covariates=args.covariates, pooled=args.pooled, task_set=args.task_set,
+                  target_days=args.target_days)
     with pd.option_context("display.width", 200, "display.max_rows", 500):
         print(summarize(run_dir).round(4).to_string())
     print(f"RUN WRITTEN to {run_dir}", file=sys.stderr)
