@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# --neighbours solar reads one October population and --bundle (the locked historical comparison CSV).
+# --neighbours padded reads both networks in --runs, --snapshot for the selected task set and --peer-snapshot
+# for the other. --padded-lock is a trusted JSON inventory with commit and runs (run ID to four file hashes).
 # Builds the baseline report (benchmark/report.py) from harness run folders.
 # It writes these tables, plus summary.md:
 # - per-cell means, relative errors and skill against the reference;
@@ -53,6 +56,7 @@ def _model_context(text: str) -> tuple[str, str]:
     return model, context
 
 
+# Dispatch explicit neighbour modes separately from ordinary and FX reporting.
 def main() -> None:
     parser = argparse.ArgumentParser(description="Baseline report from harness runs (no network)")
     parser.add_argument("--runs", type=Path, nargs="+", required=True, help="run folders (one per model)")
@@ -60,7 +64,7 @@ def main() -> None:
     parser.add_argument("--common-origins", action="store_true",
                         help="only the (sensor, origin) pairs that every run evaluated")
     parser.add_argument("--snapshot", type=Path, help="the runs' snapshot, for the halls' open-slot coverage")
-    parser.add_argument("--task-set", choices=TASK_SETS, default="october",
+    parser.add_argument("--task-set", choices=TASK_SETS,
                         help="the runs' task set (january and external require --snapshot)")
     parser.add_argument("--fx", action="store_true",
                         help="only the planned October DWD test family (external, --common-origins)")
@@ -71,8 +75,29 @@ def main() -> None:
                              "config in PICKS_CSV (repeatable)")
     parser.add_argument("--test", nargs=3, action="append", default=[], metavar=("FAMILY", "MODEL@CTX", "AGAINST@CTX"),
                         help="an extra family test chosen on validation (repeatable)")
+    parser.add_argument("--neighbours", choices=("solar", "padded"), help="fixed October weather comparisons")
+    parser.add_argument("--bundle", type=Path, help="historical comparison_long.csv for solar mode")
+    parser.add_argument("--peer-snapshot", type=Path, help="other October snapshot for the full padding gate")
+    parser.add_argument("--padded-lock", type=Path, help="verified padded release inventory")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.neighbours:
+        if (args.task_set not in ("october", "external") or not args.snapshot or args.common_origins
+                or args.fx or args.test or args.aliases or args.picks):
+            parser.error("--neighbours requires explicit October or external inputs without generic report options")
+        if args.neighbours == "solar" and (not args.bundle or args.peer_snapshot or args.padded_lock):
+            parser.error("solar requires --bundle and excludes padded options")
+        if args.neighbours == "padded" and (args.bundle or not args.peer_snapshot or not args.padded_lock):
+            parser.error("padded requires --peer-snapshot and --padded-lock without --bundle")
+        from benchmark.neighbours import build
+        directory = build(args.runs, args.out, args.snapshot, args.task_set, args.neighbours,
+                          args.bundle, args.peer_snapshot, args.padded_lock)
+        print((directory / "summary.md").read_text())
+        print(f"REPORT WRITTEN to {directory}", file=sys.stderr)
+        return
+    if args.bundle or args.peer_snapshot or args.padded_lock:
+        parser.error("neighbour inputs require --neighbours")
+    args.task_set = args.task_set or "october"
     if args.task_set != "october" and args.snapshot is None:
         parser.error(f"--task-set {args.task_set} requires --snapshot")
     if args.fx and (args.task_set != "external" or not args.common_origins or args.test or args.aliases or args.picks):
