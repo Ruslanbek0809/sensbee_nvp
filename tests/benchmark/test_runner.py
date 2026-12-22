@@ -401,3 +401,66 @@ def test_a_pooled_run_needs_a_trainer_no_covariates_and_two_sensors_per_kind(tmp
     with pytest.raises(ValueError, match="POOLED RUN"):
         run(None, "x", snapshot_dir, tmp_path / "c", tasks=two, context_days=(1,), trainer=_recording_trainer([]),
             covariates="sun", pooled=True)
+
+
+# Seasonal input reconstruction must use all authenticated peer columns, even for one context window.
+def test_season_peers(tmp_path, monkeypatch):
+    from benchmark import tasks, covariates as cv
+    from benchmark.snapshot import load_snapshot
+
+    names = tuple(tasks.EXTERNAL_TASKS)
+    files = {}
+    issue = pd.Timestamp("2026-02-01")
+    for i, name in enumerate(names):
+        raw = pd.DataFrame(dict(created_at=TIMES, temperature=PERIODIC+i))
+        if i:
+            raw = raw[raw.created_at > issue - pd.Timedelta(days=1)]
+        digest = write_raw_csv(raw, tmp_path / f"{name}.csv.gz")
+        files[name] = dict(file=f"{name}.csv.gz", sha256=digest)
+    (tmp_path / MANIFEST_NAME).write_text(json.dumps(dict(snapshot_id="test", sensors=files)))
+    monkeypatch.setitem(tasks.SEASON_NETWORKS, sha256_file(tmp_path / MANIFEST_NAME), "external")
+    frames = load_snapshot(tmp_path)
+    task = tasks.task_set("seasons", tmp_path)[0][names[0]]
+    x = tasks.target_series(frames[names[0]], task)
+
+    def inputs():
+        frame, kinds, _ = cv.build("stations", names[0], frames, x, task, issue,
+                                   (issue-pd.Timedelta(days=1), issue+pd.Timedelta(days=1)),
+                                   tasks.set_stations("seasons", tmp_path))
+        return cv.covariate_window(frame, kinds, issue, tasks.context_window(x, issue, 96).index)
+
+    a = inputs()
+    cols = [f"temperature_{s}" for s in names[1:]]
+    assert a[cols].iloc[0].isna().all() and a[cols].iloc[96:].isna().all().all()
+    peer = frames[names[1]]
+    peer.loc[peer.created_at >= issue, "temperature"] += 50
+    pd.testing.assert_frame_equal(a, inputs())
+    peer.loc[peer.created_at < issue, "temperature"] += 5
+    assert not a.equals(inputs())
+    del frames[names[2]]
+    with pytest.raises((KeyError, ValueError)):
+        inputs()
+
+
+# A broken batch must stop the seasonal job before a single-origin retry or a write.
+@pytest.mark.parametrize("failure", ["exception", "shape", "statuses"])
+def test_season_batch_failure(tmp_path, monkeypatch, failure):
+    from benchmark import tasks
+
+    path, roster = _snapshot(tmp_path)
+    monkeypatch.setitem(tasks.SEASON_NETWORKS, sha256_file(path / MANIFEST_NAME), "october")
+    monkeypatch.setattr(tasks, "seasonal_tasks", lambda network: roster)
+    calls = []
+
+    def broken(contexts, horizon, levels, seed):
+        n = len(contexts)
+        calls.append(n)
+        if failure == "exception":
+            raise RuntimeError("batch failed")
+        return (np.zeros((n, horizon - int(failure == "shape"), len(levels))),
+                ["ok"] * (n - int(failure == "statuses")))
+
+    out = tmp_path / "runs"
+    with pytest.raises((RuntimeError, ValueError), match="batch failed|MALFORMED BATCH"):
+        run(broken, "ag_naive", path, out, tasks=roster, context_days=(28,), task_set="seasons")
+    assert calls == [13] and not out.exists()

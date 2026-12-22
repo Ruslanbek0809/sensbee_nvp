@@ -278,7 +278,9 @@ TASK_SETS = ("october", "january", "external")
 
 # The weather stations of a task set: its "regular" sensors, the neighbours of the "stations" covariate sets.
 # Fixed per set, so a run on some of its sensors still gets all of them. "january" keeps the October stations.
-def set_stations(name: str) -> tuple[str, ...]:
+def set_stations(name: str, snapshot: Optional[Path] = None) -> tuple[str, ...]:
+    if name == "seasons":
+        name = season_network(snapshot)
     if name not in TASK_SETS:
         raise ValueError(f"UNKNOWN TASK SET {name}")
     tasks = EXTERNAL_TASKS if name == "external" else TASKS
@@ -370,6 +372,8 @@ def january_tasks(frames: dict[str, pd.DataFrame],
 # no notes; "january" is built from the snapshot in snapshot_dir and its manifest's cutoff ("until"), see
 # january_tasks.
 def task_set(name: str, snapshot_dir: Path) -> tuple[dict[str, SensorTask], dict[str, dict]]:
+    if name == "seasons":
+        return seasonal_tasks(season_network(snapshot_dir)), {}
     if name == "october":
         return TASKS, {}
     if name == "external":
@@ -378,3 +382,67 @@ def task_set(name: str, snapshot_dir: Path) -> tuple[dict[str, SensorTask], dict
         manifest = json.loads((Path(snapshot_dir) / MANIFEST_NAME).read_text())
         return january_tasks(load_snapshot(Path(snapshot_dir)), pd.Timestamp(manifest["until"]))
     raise ValueError(f"UNKNOWN TASK SET {name}")
+
+
+# Both networks use their original October manifests, irrespective of directory names.
+SEASON_NETWORKS = {
+    "9e091e7b88ba2ed3891437b7edbdf7f7e0b29c4e5529f98bbdd93376a26a9366": "october",
+    "74e5202a828dbf940148c2c9c42384742fcb8be5a37abc87af49c98959aeaeec": "external",
+}
+SEASON_GRID = (1, 2, 3, 4, 5, 7, 10, 14, 28)
+SPARSE = ("chronos_bolt_base", "timesfm25", "tirex", "moirai2_small")
+SIMPLE = ("ag_naive", "ag_snaive96", "ag_snaive672", "sf_mstl_arima", "ag_savg672")
+RECENT = "mask0_chronos2_recent_t0.3"
+
+
+# Resolve existing redirects before creating any directories. Check filesystem identity
+# too, since the checkout and input paths can have other spellings on a case-insensitive volume.
+def check_season_output(out: Path, *inputs: Path) -> Path:
+    from benchmark.snapshot import PROJECT_ROOT
+
+    dest = Path(out).resolve()
+    existing = [p for p in (dest, *dest.parents) if p.exists()]
+    for root in (PROJECT_ROOT, *inputs):
+        if dest.is_relative_to(Path(root).resolve()) or any(p.samefile(root) for p in existing):
+            raise ValueError(f"PROTECTED SEASONAL OUTPUT DESTINATION {out}")
+    return dest
+
+
+# Resolve before any sensor selection.
+def season_network(snapshot: Path) -> str:
+    from benchmark.snapshot import sha256_file
+
+    network = SEASON_NETWORKS.get(sha256_file(Path(snapshot) / MANIFEST_NAME))
+    if not network:
+        raise ValueError("UNRECOGNIZED SEASONAL SNAPSHOT MANIFEST")
+    return network
+
+
+# End each historical test at the original validation boundary.
+def seasonal_tasks(network: str) -> dict[str, SensorTask]:
+    from dataclasses import replace
+
+    result = {}
+    for sensor, task in (EXTERNAL_TASKS if network == "external" else TASKS).items():
+        if task.secondary:
+            continue
+        hall = task.kind == "visitors"
+        result[sensor] = replace(task, test_start="2025-11-08" if hall else "2025-11-01",
+                                 test_end=_date(period_bounds(task, "validation")[0]),
+                                 season_start="2025-10-11" if hall else None)
+    return result
+
+
+# Each entry represents one complete job with its own validity union.
+def season_jobs(roster: dict) -> dict:
+    weather = tuple(s for s, t in roster.items() if t.kind == "regular")
+    halls = tuple(s for s in roster if s not in weather)
+    jobs = {m: (tuple(roster), (28,)) for m in SIMPLE}
+    jobs.update({m: (tuple(roster), (1, 7, 28)) for m in SPARSE})
+    jobs["chronos2"] = tuple(roster), SEASON_GRID
+    jobs["chronos2+sun"] = weather, SEASON_GRID
+    jobs["chronos2+stations"] = weather, (1, 28)
+    if halls:
+        jobs["chronos2+cal_open"] = halls, (1, 28)
+        jobs[RECENT] = halls, (28,)
+    return jobs

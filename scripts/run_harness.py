@@ -107,6 +107,20 @@ def dry_run(snapshot_dir: Path, tasks: dict[str, SensorTask], period: str,
     return pd.DataFrame(rows)
 
 
+# Include empty months and the complete ordered candidate fingerprint.
+def seasonal_calendar(snapshot: Path, tasks: dict, days: tuple) -> None:
+    from hashlib import sha256
+
+    frames = load_snapshot(snapshot)
+    for sensor, task in tasks.items():
+        table = origin_table(target_series(frames[sensor], task), task, "test", days)
+        local = table.origin.dt.tz_localize("UTC").dt.tz_convert("Europe/Berlin")
+        print(sensor, sha256(table.to_csv(index=False).encode()).hexdigest())
+        for month, rows in table.groupby(local.dt.strftime("%Y-%m")):
+            print(month, len(rows), int(rows.valid.sum()), local[rows.index][rows.valid].dt.date.nunique(),
+                  json.dumps(rows.reason.value_counts().to_dict(), sort_keys=True))
+
+
 # Mean metrics per sensor, context and horizon over the origins that did not fail, with the origin counts.
 # Every cell is shown, including one where all origins failed. Contexts keep the order of the run.
 def summarize(run_dir: Path) -> pd.DataFrame:
@@ -129,7 +143,7 @@ def main() -> None:
                                             *LLMTIME, *MASKED],
                         help="check forecaster, baseline, zero-shot, trained, fine-tuned or LLMTime model")
     parser.add_argument("--dry-run", action="store_true", help="list the origins per sensor and write nothing")
-    parser.add_argument("--task-set", choices=TASK_SETS, default="october",
+    parser.add_argument("--task-set", choices=(*TASK_SETS, "seasons"), default="october",
                         help="the tasks: october (TASKS), january (built from the snapshot, hall rules P1) or "
                              "external (the DWD stations)")
     parser.add_argument("--sensors", nargs="+", help="default: every sensor of the task set")
@@ -171,6 +185,29 @@ def main() -> None:
         parser.error(f"{missing} are not in the {args.task_set} task set (notes: {[notes.get(s) for s in missing]})")
     if args.target_days is not None and args.sensors is None:
         sensors = [sensor for sensor in sensors if tasks[sensor].kind == "regular"]
+    if args.task_set == "seasons":
+        from benchmark.tasks import check_season_output, season_jobs
+
+        jobs = season_jobs(tasks)
+        recipe = args.model
+        if args.mask_threshold == 0.3:
+            recipe = f"{recipe}_t0.3"
+        if args.covariates:
+            recipe = f"{recipe}+{args.covariates}"
+        if (args.period != "test" or args.seed or args.origin_stride != 1 or args.pooled
+                or args.target_days is not None or args.band_factor is not None
+                or args.mask_threshold not in (None, 0.3) or len(set(sensors)) != len(sensors)
+                or requested not in [days for _, days in jobs.values()]
+                or (recipe is not None and (not args.sensors or jobs.get(recipe) != (tuple(sensors), requested)))):
+            parser.error("invalid seasonal job")
+        if args.dry_run:
+            seasonal_calendar(args.snapshot, {s: tasks[s] for s in sensors}, requested)
+            return
+        if args.out is not None:
+            try:
+                args.out = check_season_output(args.out, args.snapshot)
+            except ValueError as exc:
+                parser.error(str(exc))
     tasks = {sensor: tasks[sensor] for sensor in sensors}
     name = args.model
     if args.target_days is not None:

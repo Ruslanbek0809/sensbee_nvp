@@ -393,3 +393,44 @@ def test_each_task_set_has_its_own_weather_stations():
     assert set_stations("external") == ("DWD_MARTINRODA", "DWD_SCHMUECKE", "DWD_NEUHAUS")
     with pytest.raises(ValueError, match="UNKNOWN TASK SET"):
         set_stations("march")
+
+
+# A sparse job retains origins lost only to the 5-day coverage check.
+def test_season_boundaries(tmp_path, monkeypatch, capsys):
+    from benchmark import tasks
+    from scripts import run_harness as cli
+    from benchmark.snapshot import sha256_file
+
+    path = tmp_path / "manifest.json"
+    path.write_text("{}")
+    monkeypatch.setitem(tasks.SEASON_NETWORKS, sha256_file(path), "external")
+    roster, _ = task_set("seasons", tmp_path)
+    assert set(roster) == set(EXTERNAL_TASKS)
+    assert set(set_stations("seasons", tmp_path)) == set(roster)
+    t = next(iter(roster.values()))
+    dates = candidate_origins(t, "test")
+    assert dates[0] == pd.Timestamp("2025-11-01") and dates[-1] == pd.Timestamp("2026-07-08")
+    assert (dates.to_series().diff().dropna() == pd.Timedelta(hours=6)).all()
+    x = pd.Series(1., index=pd.date_range("2025-10-04", "2026-07-09", freq="15min"))
+    x.iloc[-1] = np.nan
+    x.iloc[-96] = np.nan
+    x.iloc[2688-480:2688-432] = np.nan
+    assert origin_table(x, t, "test", tasks.SEASON_GRID).valid.iloc[0]
+    x.iloc[2688-432] = np.nan
+    assert origin_table(x, t, "test").valid.iloc[0]
+    assert origin_table(x, t, "test", tasks.SEASON_GRID).reason.iloc[[0, -1]].tolist() == [
+        "low_coverage", "target_gap"]
+    assert origin_table(x.iloc[1:], t, "test").reason.iloc[0] == "short_history"
+    for start, expected in [("2025-10-31", "excluded"), ("2025-11-02", "ok")]:
+        outage = ((start, "2025-11-03", "down"),)
+        assert origin_table(x, dataclasses.replace(t, exclusions=outage), "test").reason.iloc[0] == expected
+    for extra in [["--period", "validation"], ["--model", "toto"], ["--sensors", "PARKPLATZ_EAZ"],
+                  ["--origin-stride", "2"], ["--model", "chronos2", "--sensors", *roster]]:
+        monkeypatch.setattr("sys.argv", ["run", "--snapshot", str(tmp_path), "--task-set", "seasons",
+                                        "--dry-run", "--contexts", "28", *extra])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+    path.write_text('{"snapshot_id":"sensbee-2027-01-04"}')
+    with pytest.raises(ValueError, match="MANIFEST"):
+        task_set("seasons", tmp_path)

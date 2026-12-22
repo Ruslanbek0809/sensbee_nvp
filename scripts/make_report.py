@@ -64,7 +64,7 @@ def main() -> None:
     parser.add_argument("--common-origins", action="store_true",
                         help="only the (sensor, origin) pairs that every run evaluated")
     parser.add_argument("--snapshot", type=Path, help="the runs' snapshot, for the halls' open-slot coverage")
-    parser.add_argument("--task-set", choices=TASK_SETS,
+    parser.add_argument("--task-set", choices=(*TASK_SETS, "seasons"),
                         help="the runs' task set (january and external require --snapshot)")
     parser.add_argument("--fx", action="store_true",
                         help="only the planned October DWD test family (external, --common-origins)")
@@ -81,6 +81,13 @@ def main() -> None:
     parser.add_argument("--padded-lock", type=Path, help="verified padded release inventory")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.task_set == "seasons":
+        if (not args.snapshot or not args.peer_snapshot or args.neighbours or args.bundle or args.padded_lock
+                or args.common_origins or args.fx or args.test or args.aliases or args.picks):
+            parser.error("seasons requires both snapshots and no other report switches")
+        from benchmark.seasons import build
+        print(build(args.snapshot, args.peer_snapshot, args.runs, args.out))
+        return
     if args.neighbours:
         if (args.task_set not in ("october", "external") or not args.snapshot or args.common_origins
                 or args.fx or args.test or args.aliases or args.picks):

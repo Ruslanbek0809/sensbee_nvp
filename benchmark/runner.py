@@ -120,12 +120,11 @@ def _call(forecaster: Forecaster, contexts: list[pd.Series], levels: tuple[float
 # Calls the forecaster on one batch and checks its output.
 # Contexts of different lengths are forecast in one call per length, in their original order within each.
 # Covariate windows stay paired with their contexts.
-# On an exception or a malformed batch result it retries the origins one by one, so one bad origin can't fail the
-# whole batch.
+# Ordinary runs retry a broken batch one origin at a time. Seasonal runs stop at the first broken batch.
 # Returns quantiles [n, HORIZON, levels] (NaN for failed origins) and the status per origin ("ok", "fallback" or
 # "failed").
 def _predict(forecaster: Forecaster, contexts: list[pd.Series], levels: tuple[float, ...], seed: int,
-             covariates: Optional[list[pd.DataFrame]] = None) -> tuple[np.ndarray, list[str]]:
+             covariates: Optional[list[pd.DataFrame]] = None, *, retry: bool = True) -> tuple[np.ndarray, list[str]]:
     n = len(contexts)
     lengths = [len(c) for c in contexts]
     if len(set(lengths)) > 1:
@@ -134,7 +133,8 @@ def _predict(forecaster: Forecaster, contexts: list[pd.Series], levels: tuple[fl
         for length in dict.fromkeys(lengths):
             group = [i for i in range(n) if lengths[i] == length]
             out[group], group_status = _predict(forecaster, [contexts[i] for i in group], levels, seed,
-                                                None if covariates is None else [covariates[i] for i in group])
+                                                None if covariates is None else [covariates[i] for i in group],
+                                                retry=retry)
             for i, status in zip(group, group_status):
                 statuses[i] = status
         return out, statuses
@@ -143,8 +143,12 @@ def _predict(forecaster: Forecaster, contexts: list[pd.Series], levels: tuple[fl
         quantiles = np.array(quantiles, dtype=float)
         if quantiles.shape == (n, HORIZON, len(levels)) and len(status) == n:
             return _check(quantiles, list(status))
+        if not retry:
+            raise ValueError(f"MALFORMED BATCH RESULT {quantiles.shape} with {len(status)} statuses for {n} origins")
         logger.warning(f"MALFORMED BATCH RESULT {quantiles.shape} with {len(status)} statuses; RETRYING {n} ORIGINS")
     except Exception as exc:
+        if not retry:
+            raise
         logger.warning(f"BATCH FAILED ({type(exc).__name__}: {exc}); RETRYING {n} ORIGINS ONE BY ONE")
     out = np.full((n, HORIZON, len(levels)), np.nan)
     statuses = ["failed"] * n
@@ -282,6 +286,15 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
         raise ValueError(f"ORIGIN STRIDE {origin_stride} MUST BE AT LEAST 1")
     tasks = TASKS if tasks is None else tasks
     params = model_params or {}
+    if task_set == "seasons":
+        from benchmark.tasks import check_season_output, season_jobs, task_set as resolve
+
+        roster, _ = resolve(task_set, snapshot_dir)
+        if (season_jobs(roster).get(model) != (tuple(tasks), context_days)
+                or any(task != roster[s] for s, task in tasks.items()) or period != "test"
+                or pooled or trainer is not None or target_days is not None or seed != 0 or origin_stride != 1
+                or covariates != (model.partition("+")[2] or None)):
+            raise ValueError("INVALID SEASONAL RUN")
     if target_days is not None:
         name, required = short_target_recipe(target_days, context_days, tasks, task_set, covariates)
         if trainer is not None or pooled or {"band_factor", "threshold"} & params.keys():
@@ -305,6 +318,8 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
     started = datetime.now(timezone.utc)
     code = git_state()  # at the start: the code that runs, even if a commit happens during a long run
     run_dir = Path(out_root) / (run_id or f"{started:%Y-%m-%dT%H%M%SZ}_{model}")
+    if task_set == "seasons":
+        run_dir = check_season_output(run_dir, snapshot_dir)
     if run_dir.exists():
         raise FileExistsError(f"{run_dir} EXISTS; runs are never overwritten")
 
@@ -330,7 +345,7 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
         if covariates is not None:
             longest = pd.Timedelta(days=max(validity_context_days(context_days)))
             frame, kinds, info = cov.build(covariates, sensor, frames, series, task, start, (start - longest, end),
-                                           set_stations(task_set))
+                                           set_stations(task_set, snapshot_dir))
             counts[sensor]["covariates"] = {"columns": kinds,
                                             "coverage": cov.coverage(frame, kinds, start - longest, end), **info}
         sensor_forecaster = forecaster
@@ -349,13 +364,17 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
             windows = None if frame is None else [cov.covariate_window(frame, kinds, origin, context.index)
                                                   for origin, context in zip(origins, contexts)]
             if sensor_forecaster is not None and origins:
-                quantiles, status = _predict(sensor_forecaster, contexts, levels, seed, windows)
+                quantiles, status = _predict(sensor_forecaster, contexts, levels, seed, windows,
+                                             retry=task_set != "seasons")
             else:  # the fit failed, or nothing to forecast
                 quantiles, status = np.full((len(origins), HORIZON, len(levels)), np.nan), ["failed"] * len(origins)
-            crossed = int(np.any(np.diff(quantiles, axis=-1) < 0, axis=-1).sum())
+            crossings = np.any(np.diff(quantiles, axis=-1) < 0, axis=-1)
+            crossed = int(crossings.sum())
             quantiles = np.sort(quantiles, axis=-1)
             counts[sensor]["contexts"][label] = {**{s: status.count(s) for s in (*STATUSES, "failed")},
                                                  "crossed_steps": crossed}
+            if task_set == "seasons":
+                counts[sensor]["contexts"][label]["crossed_indices"] = np.flatnonzero(crossings).tolist()
             for i, origin in enumerate(origins):
                 if status[i] == "failed":
                     rows = [{"horizon_steps": h, **{name: np.nan for name in METRICS}} for h in REPORT_STEPS]
@@ -409,6 +428,9 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
         "finished_utc": finished.strftime("%Y-%m-%dT%H:%M:%S"),
         "runtime_s": round((finished - started).total_seconds(), 3),
     }
+    if task_set == "seasons":
+        record["origins_sha256"] = sha256_file(run_dir / "origins.csv")
+        record["metrics_sha256"] = sha256_file(run_dir / "metrics.csv")
     (run_dir / "run.json").write_text(json.dumps(record, indent=2))
     logger.info(f"RUN WRITTEN to {run_dir}")
     return run_dir

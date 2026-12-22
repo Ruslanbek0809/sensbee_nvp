@@ -503,3 +503,37 @@ def test_training_covariates_leave_out_the_closed_season():
     assert not ((rows.index >= pd.Timestamp("2026-04-01")) & (rows.index < pd.Timestamp("2026-09-05"))).any()
     assert rows.index[-1] == cutoff - pd.Timedelta("15min") and not rows.isna().any().any()
     assert (rows.loc["2026-09-05":, "open_share"] < 1).any()  # new-season rows still learn from the old season (D5)
+
+
+# Exercise the historical profile and rolling mask on a raw loaded hall with a repeated Berlin hour.
+def test_season_profile(tmp_path):
+    from benchmark.snapshot import load_snapshot
+    from benchmark.tasks import seasonal_tasks
+    from benchmark.report import open_slots
+
+    task = seasonal_tasks("october")["EISHALLE"]
+    start = pd.Timestamp(task.test_start)
+    idx = pd.date_range("2025-10-10", "2025-12-27", freq="15min")
+    values = np.where((idx >= "2025-10-11") & (idx < start), 4., 0.)
+    values[idx == "2025-10-26 01:00"] = 0.
+    raw = pd.DataFrame(dict(created_at=idx, visitors_total=values))
+    digest = write_raw_csv(raw, tmp_path / "hall.csv.gz")
+    (tmp_path / MANIFEST_NAME).write_text(json.dumps({"snapshot_id": "test", "sensors": {
+        "EISHALLE": {"file": "hall.csv.gz", "sha256": digest}}}))
+    x = target_series(load_snapshot(tmp_path)["EISHALLE"], task)
+    p = cov.open_profile(x, task, start)
+    assert p[6, 8] == .8 and np.sum(p == 1) == 671
+    outage = (("2025-10-26 01:00", "2025-10-26 01:15", "loss"),)
+    assert cov.open_profile(x, dataclasses.replace(task, exclusions=outage), start).min() == 1
+    x.loc[start:] = 99
+    np.testing.assert_array_equal(cov.open_profile(x, task, start), p)
+    pairs = pd.DataFrame(dict(sensor="EISHALLE", origin=[start, pd.Timestamp("2025-12-25")]))
+    slots = open_slots(tmp_path, {"EISHALLE": task}, pairs)
+    assert slots.groupby("origin").open.sum().tolist() == [96, 0]
+    assert 2 not in cov.berlin(pd.date_range("2026-03-29", periods=12, freq="15min")).hour
+    # Ten weekly observations make the equality boundary observable, unlike a four-week slot.
+    from benchmark.models.mask_models import closed_steps
+    weeks = pd.date_range("2025-11-10", periods=70*96, freq="15min")
+    history = pd.Series(0., index=weeks)
+    history.iloc[[0, 7*96, 14*96]] = 1.
+    assert closed_steps(history, 2, .3).tolist() == [False, True]
