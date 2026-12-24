@@ -275,10 +275,12 @@ def test_a_january_snapshot_fits_a_hall_up_to_its_window_start(tmp_path, hall_ra
         sensors[name] = {"file": f"raw/{name}.csv.gz", "sha256": sha256}
     (snapshot_dir / MANIFEST_NAME).write_text(json.dumps(
         {"snapshot_id": "test-january", "until": "2027-01-10T00:00:00", "sensors": sensors}))
-    tasks, notes = task_set("january", snapshot_dir)
+    outages = tmp_path / "outages.json"
+    outages.write_text(json.dumps({"snapshot_id": "test-january", "outages": []}))
+    tasks, notes = task_set("january", snapshot_dir, outages)
     calls = []
     run_dir = run(None, "trained", snapshot_dir, tmp_path / "runs", tasks={"SCHWIMMHALLE": tasks["SCHWIMMHALLE"]},
-                  context_days=(28,), trainer=_recording_trainer(calls), task_set="january")
+                  context_days=(28,), trainer=_recording_trainer(calls), task_set="january", outages=outages)
 
     assert "EISHALLE" not in tasks and notes["EISHALLE"]["status"] == "not reopened"
     record = _record(run_dir)

@@ -31,7 +31,7 @@ from benchmark import covariates as cov
 from benchmark.models.mask_models import mask_forecaster, recent_mask_forecaster
 from benchmark.runner import _predict, naive_forecaster, run
 from benchmark.snapshot import MANIFEST_NAME, write_raw_csv
-from benchmark.tasks import EXTERNAL_TASKS, HORIZON, QUANTILE_LEVELS, TASKS, SensorTask, target_series
+from benchmark.tasks import EXTERNAL_TASKS, HORIZON, QUANTILE_LEVELS, TASKS, SensorTask, set_stations, target_series
 
 TIMES = pd.date_range("2026-01-01", "2026-02-10", freq="15min", inclusive="left")  # 40 days of 15-min rows
 STATION = "MANEBACH_WEATHER_STATION"
@@ -537,3 +537,22 @@ def test_season_profile(tmp_path):
     history = pd.Series(0., index=weeks)
     history.iloc[[0, 7*96, 14*96]] = 1.
     assert closed_steps(history, 2, .3).tolist() == [False, True]
+
+
+# The neighbours alone: no solar or time column, and nothing measured from the origin on can enter.
+def test_temps_holds_only_the_past_of_the_neighbours():
+    index = pd.date_range("2026-08-01", periods=40 * 96, freq="15min")
+    station, *others = set_stations("october")
+    origin = pd.Timestamp("2026-09-05")
+    windows = []
+    for future in (100.0, -100.0):
+        frames = {name: pd.DataFrame({"created_at": index, "temperature": np.where(index >= origin, future, i)})
+                  for i, name in enumerate([station, *others])}
+        series = target_series(frames[station], TASKS[station])
+        frame, kinds, _ = cov.build("temps", station, frames, series, TASKS[station], origin,
+                                           stations=(station, *others))
+        assert kinds == {f"temperature_{name}": "past" for name in others}
+        windows.append(cov.covariate_window(frame, kinds, origin, index[index < origin][-96:]))
+    pd.testing.assert_frame_equal(*windows)
+    assert windows[0].iloc[:96].eq([1, 2]).all().all() and windows[0].iloc[96:].isna().all().all()
+    assert windows[0].attrs["future_columns"] == []

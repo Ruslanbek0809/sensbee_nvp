@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from benchmark.inference import ewc
 from benchmark.metrics import METRICS, relative_skill
 from benchmark.report import (
     BLOCK_DAYS, BOOTSTRAP_SAMPLES, BOOTSTRAP_SEED, PROBABILISTIC, block_bootstrap, open_slots, sensor_groups,
@@ -91,6 +92,8 @@ def _score(rows: pd.DataFrame, daily: pd.DataFrame, last: pd.DataFrame, point_on
                 raise
             interval_note = str(exc)
             mean = (own.MASE - comparator).mean()
+    cosine = ewc(own.MASE, comparator) if better and np.isfinite(scores["MASE"]) else dict(
+        low=np.nan, high=np.nan, note="incomplete paired MASE")
     return {
         **scores, "better": better, "simple_tie": bool(better and ref.MASE.mean() == naive.MASE.mean()),
         "daily_MASE": ref.MASE.mean(skipna=False), "last_MASE": naive.MASE.mean(skipna=False),
@@ -101,6 +104,9 @@ def _score(rows: pd.DataFrame, daily: pd.DataFrame, last: pd.DataFrame, point_on
         "ratio_better": _ratio(scores["MASE"], comparator.mean()) if better else np.nan,
         "delta_MASE": mean, "ci_low": low, "ci_high": high,
         "excludes_zero": bool(low > 0 or high < 0) if np.isfinite(low) else None,
+        "ci_low_ewc": cosine["low"], "ci_high_ewc": cosine["high"], "interval_note_ewc": cosine["note"],
+        "direction_ewc": ("lower" if cosine["high"] < 0 else "higher" if cosine["low"] > 0 else "includes zero")
+        if not cosine["note"] else "",
     }
 
 
@@ -256,10 +262,12 @@ def tables(snapshot: Path, tasks: dict[str, SensorTask], records: dict, metrics:
 # Keep losses, failed comparisons and negative findings visible next to the descriptive results.
 def _summary(population: str, notes: dict, cells: pd.DataFrame, crosses: pd.DataFrame) -> str:
     lines = [f"# Onboarding map · {population}", ""]
-    if population == "external":
+    if population.startswith("external"):
         lines += ["Based on data from Deutscher Wetterdienst, averaged over individual values (CC BY 4.0).", ""]
     lines += [
-        "Descriptive restricted-history replay on established sensors. October results are exploratory.",
+        "Descriptive restricted-history replay on established sensors. October results are exploratory."
+        if not population.endswith("january") else
+        "Descriptive restricted-history replay on established sensors, on the January period.",
         "History can carry earlier values through forward filling. Bolt and TiRex use at most 2,048 steps.",
         "The stations recipe includes solar inputs and past neighbours. Calendar and solar inputs are known ahead.",
         "The cal_open recipes use a historical profile. The long-run mask uses the fixed 0.3 threshold.",
@@ -273,7 +281,8 @@ def _summary(population: str, notes: dict, cells: pd.DataFrame, crosses: pd.Data
         "Exact ties use yesterday. SQL skill always uses yesterday at 28 days.",
         "Skill is one minus the geometric mean of sensor ratios clipped to [0.01, 100].",
         "Positive skill means lower error. Crossover requires strictly positive skill through day 28.",
-        "Intervals use paired MASE differences against the fixed hurdle and circular seven-day Berlin blocks.",
+        "Intervals use paired MASE differences against the fixed hurdle. The primary ones (_ewc) come from the "
+        "equal-weighted cosine estimator, the others from circular seven-day Berlin blocks.",
         "These are individual 95% intervals. They support no ranking or simultaneous inference.",
         "Blank estimates indicate unavailable evidence. Failed forecasts stay in the paired population.",
         "The lead curve gives individual-step MAE, averaged equally across sensors. Map windows are prefixes.", "",

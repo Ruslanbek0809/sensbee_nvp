@@ -23,9 +23,14 @@
 #   in the data, with each closed season (season end + 1 day to the next reopening) as an exclusion. The season
 #   opening profile starts at the current reopening (season_start).
 # "external" (6a.12 X3) is EXTERNAL_TASKS: three DWD stations near Ilmenau on the SensBee weather windows, from an
-# external-<until> snapshot (scripts/snapshot_external.py).
+# external-<until> snapshot (scripts/snapshot_external.py). "external_january" is the same three stations on the
+# confirmatory period.
+#
+# Outages of the confirmatory period (load_outages) come from a dated JSON file, because they can only be listed after
+# the snapshot exists, when this code is frozen. The file's SHA-256 is recorded with every run.
 
 import dataclasses
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -273,7 +278,8 @@ EXTERNAL_TASKS: dict[str, SensorTask] = {
     for name in ("DWD_MARTINRODA", "DWD_SCHMUECKE", "DWD_NEUHAUS")
 }
 
-TASK_SETS = ("october", "january", "external")
+TASK_SETS = ("october", "january", "external", "external_january")
+LATER_SETS = ("january", "external_january")  # the confirmatory period; these take an outage file
 
 
 # The weather stations of a task set: its "regular" sensors, the neighbours of the "stations" covariate sets.
@@ -283,7 +289,7 @@ def set_stations(name: str, snapshot: Optional[Path] = None) -> tuple[str, ...]:
         name = season_network(snapshot)
     if name not in TASK_SETS:
         raise ValueError(f"UNKNOWN TASK SET {name}")
-    tasks = EXTERNAL_TASKS if name == "external" else TASKS
+    tasks = EXTERNAL_TASKS if name.startswith("external") else TASKS
     return tuple(sensor for sensor, task in tasks.items() if task.kind == "regular")
 
 
@@ -368,19 +374,97 @@ def january_tasks(frames: dict[str, pd.DataFrame],
     return tasks, notes
 
 
+# Keep the bytes used to build the calendar, even if the file is replaced during a run.
+@dataclass(frozen=True)
+class OutageFile:
+    name: str
+    data: bytes
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.data).hexdigest()
+
+    # The run record is itself pinned in the neighbour release inventory.
+    def verify(self, record: dict) -> None:
+        if (record.get("outages") or {}).get("sha256") != self.sha256:
+            raise ValueError("OUTAGE FILE DOES NOT MATCH THE RUN")
+
+
+# Read once at the entry point. Direct calls can still supply a path.
+def read_outages(path: Path | OutageFile | None) -> OutageFile:
+    if path is None:
+        raise ValueError("JANUARY REQUIRES AN OUTAGE FILE")
+    if isinstance(path, OutageFile):
+        return path
+    return OutageFile(Path(path).name, Path(path).read_bytes())
+
+
+# Reads the outage inventory of a snapshot: {"snapshot_id": ..., "outages": [{"sensors": [...], "start": ..., "end": ...,
+# "reason": ..., "evidence": ...}]}. Times are naive UTC, [start, end). An empty list is a valid inventory: it states that
+# nothing was found. Returns (start, end, reason) entries per sensor.
+# Refuses anything incomplete, so a typo can't silently leave an outage in the scores.
+def load_outages(path: Path | OutageFile, snapshot_id: str, sensors: tuple[str, ...]) -> dict[str, tuple]:
+    inventory = json.loads(read_outages(path).data)
+    if (not isinstance(inventory, dict) or set(inventory) != {"snapshot_id", "outages"}
+            or inventory["snapshot_id"] != snapshot_id or not isinstance(inventory["outages"], list)):
+        raise ValueError(f"OUTAGE FILE IS NOT FOR SNAPSHOT {snapshot_id}")
+    found: dict[str, list] = {}
+    for entry in inventory["outages"]:
+        fields = ("start", "end", "reason", "evidence")
+        if (not isinstance(entry, dict) or set(entry) != {"sensors", *fields}
+                or not isinstance(entry["sensors"], list) or not entry["sensors"]
+                or not all(isinstance(s, str) for s in entry["sensors"])
+                or not all(isinstance(entry[k], str) and entry[k].strip() for k in fields)):
+            raise ValueError(f"INCOMPLETE OUTAGE ENTRY {entry}")
+        try:
+            start, end = pd.Timestamp(entry["start"]), pd.Timestamp(entry["end"])
+        except ValueError as exc:
+            raise ValueError(f"INVALID OUTAGE TIMES: {entry}") from exc
+        if start.tzinfo or end.tzinfo or not start < end:
+            raise ValueError(f"OUTAGE NEEDS NAIVE UTC TIMES WITH start < end: {entry}")
+        unknown = set(entry["sensors"]) - set(sensors)
+        if unknown:
+            raise ValueError(f"UNKNOWN SENSORS IN OUTAGE FILE: {sorted(unknown)}")
+        for sensor in entry["sensors"]:
+            found.setdefault(sensor, []).append((entry["start"], entry["end"], entry["reason"]))
+    return {sensor: tuple(entries) for sensor, entries in found.items()}
+
+
+# The tasks with the outages of the file added to their exclusions. A sensor without a task (e.g. a hall that hasn't
+# reopened) has nothing to exclude.
+def with_outages(tasks: dict[str, SensorTask], outages: dict[str, tuple]) -> dict[str, SensorTask]:
+    return {name: dataclasses.replace(task, exclusions=(*task.exclusions, *outages.get(name, ())))
+            for name, task in tasks.items()}
+
+
 # The tasks of a named task set (TASK_SETS) and their notes. "october" is TASKS and "external" EXTERNAL_TASKS, with
 # no notes; "january" is built from the snapshot in snapshot_dir and its manifest's cutoff ("until"), see
-# january_tasks.
-def task_set(name: str, snapshot_dir: Path) -> tuple[dict[str, SensorTask], dict[str, dict]]:
+# january_tasks. "external_january" is EXTERNAL_TASKS on [CONFIRM_START, cutoff).
+# outages: the outage file of a LATER_SETS snapshot (load_outages).
+def task_set(name: str, snapshot_dir: Path, outages: Path | OutageFile | None = None, *,
+             frames: dict[str, pd.DataFrame] | None = None) -> tuple[dict[str, SensorTask], dict[str, dict]]:
+    if outages is not None and name not in LATER_SETS:
+        raise ValueError(f"TASK SET {name} HAS FIXED EXCLUSIONS AND TAKES NO OUTAGE FILE")
     if name == "seasons":
         return seasonal_tasks(season_network(snapshot_dir)), {}
     if name == "october":
         return TASKS, {}
     if name == "external":
         return EXTERNAL_TASKS, {}
-    if name == "january":
+    if name in LATER_SETS:
         manifest = json.loads((Path(snapshot_dir) / MANIFEST_NAME).read_text())
-        return january_tasks(load_snapshot(Path(snapshot_dir)), pd.Timestamp(manifest["until"]))
+        until = pd.Timestamp(manifest["until"])
+        if name == "january":
+            if frames is None:
+                frames = load_snapshot(Path(snapshot_dir))
+            known, (tasks, notes) = TASKS, january_tasks(frames, until)
+        else:
+            known, notes = EXTERNAL_TASKS, {}
+            tasks = {sensor: dataclasses.replace(task, test_start=CONFIRM_START, test_end=_date(until))
+                     for sensor, task in EXTERNAL_TASKS.items()}
+        if outages is not None:
+            tasks = with_outages(tasks, load_outages(outages, manifest["snapshot_id"], tuple(known)))
+        return tasks, notes
     raise ValueError(f"UNKNOWN TASK SET {name}")
 
 

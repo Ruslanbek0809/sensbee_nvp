@@ -45,6 +45,8 @@
 # - "wx" (halls): temperature and precipitation_rate (past) as an input for the visitor counts: Manebach's, and in
 #   each 15-min bucket Manebach lacks, Stützerbach's, else Frauenwald's (owner decision 2026-10-26: no single station
 #   covers both halls' windows; Manebach misses much of Dec 2025-Jan 2026). The share from each station is recorded.
+# - "temps" (weather, fixed 2026-12-23, before any run): the other stations' temperature alone, without the "sun"
+#   columns. With "sun" and "stations" it separates what neighbours add from what the solar inputs change. Exploratory.
 # series_open_profile() computes the same share from any series. Phase 5 uses it on each 28-day context, because the
 # service can compute that profile without knowing when a season starts (D5-2).
 
@@ -110,6 +112,7 @@ COVARIATE_SETS: dict[str, CovariateSet] = {
     "sun": CovariateSet("regular", ("sun",)),
     "met": CovariateSet("regular", ("sun", "met")),
     "stations": CovariateSet("regular", ("sun", "stations")),
+    "temps": CovariateSet("regular", ("stations",)),
     "met_oracle": CovariateSet("regular", ("sun", "met_oracle")),
     "stations96": CovariateSet("regular", ("sun", "stations96")),   # Phase 6a sets (header)
     "wx": CovariateSet("visitors", ("wx",)),

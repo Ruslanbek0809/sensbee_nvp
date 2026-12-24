@@ -26,10 +26,12 @@
 #   on per-origin MAE at 24 h (QL as a second column), per sensor, with Holm's correction within the family.
 #   Next to it: the effect size, the mean MASE difference at 24 h, with a 95 % interval from a bootstrap over whole
 #   Berlin days (the 6-hourly origins overlap, so days, not origins, are resampled).
-# - Statistics v2 (protocol P2, audit F-03): loss differences stay correlated from day to day, so every DM test in
+# - Primary inference: the equal-weighted cosine test and interval (benchmark/inference.py, "_ewc" columns). The
+#   "verdict" column in families.csv follows it after Holm's correction. The two items around it are sensitivity checks.
+# - Two lag settings (protocol P2): loss differences stay correlated from day to day, so every DM test in
 #   dm.csv and dm_base.csv, and the MAE test in families.csv, has a second column with 28 lags (7 days of origins)
-#   next to the primary lag rule. A family test is "robust" only if it is significant after Holm under both
-#   ("bandwidth" column). The effect-size interval comes from a circular block bootstrap over 7 consecutive Berlin
+#   next to the primary lag rule. The "bandwidth" column says "robust" if a test is significant after
+#   Holm under both. The sensitivity interval of the effect comes from a circular block bootstrap over 7 consecutive Berlin
 #   calendar days ("_block7" columns); the single-day interval stays as the second one.
 # - COV80_open: for the halls, the coverage of the 80 % interval on open slots only. A slot is open when the hall's
 #   opening profile over the 28 days before the origin is >= 0.3 there (owner decision 2026-10-26; the rule the
@@ -53,11 +55,12 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
+from benchmark.inference import EWC_LEVEL, EWC_SCALE, ewc, verdict
 from benchmark.metrics import METRICS, relative_errors, relative_skill, window_metrics
 from benchmark.snapshot import BUCKETS_PER_DAY, MANIFEST_NAME, git_state, load_snapshot
 from benchmark.tasks import (
-    EXTERNAL_TASKS, HORIZON, QUANTILE_LEVELS, REPORT_STEPS, TASKS, SensorTask, candidate_origins, context_window,
-    target_series,
+    CONFIRM_START, EXTERNAL_TASKS, HORIZON, QUANTILE_LEVELS, REPORT_STEPS, TASKS, SensorTask, candidate_origins, context_window,
+    LATER_SETS, OutageFile, read_outages, target_series, task_set as resolve,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,15 +92,59 @@ class FamilyTest:
     against_context: str
 
 
-# The October external design is fixed independently of available runs and future additions to the registry.
-def fx_plan() -> tuple[list[FamilyTest], pd.DataFrame]:
-    models = ("chronos2", "chronos_bolt_base", "timesfm25", "tirex", "toto", "moirai2_small")
+# The six primary foundation models of the protocol. The exploratory ones never enter these families.
+PRIMARY_TSFMS = ("chronos2", "chronos_bolt_base", "timesfm25", "tirex", "toto", "moirai2_small")
+FX_OCTOBER = "external-2026-10-01"
+
+
+# The external design is fixed independently of available runs and future additions to the registry. The later period
+# repeats it on its own snapshot with its own correction; a model without a run keeps its places as unavailable.
+def fx_plan(snapshot_id: str = FX_OCTOBER) -> tuple[list[FamilyTest], pd.DataFrame]:
+    models = PRIMARY_TSFMS
     tests = [FamilyTest("FX", m, "28d", "ag_snaive96", "28d") for m in models]
     tests += [FamilyTest("FX", "chronos2", "28d", m, "28d") for m in models[1:]]
     tests += [FamilyTest("FX", "chronos2+stations", c, "chronos2", c) for c in ("1d", "28d")]
-    rows = [{"population": "DWD", "snapshot_id": "external-2026-10-01", "period": "test",
+    rows = [{"population": "DWD", "snapshot_id": snapshot_id, "period": "test",
              "sensor": sensor, **vars(test), "horizon_steps": 96} for test in tests for sensor in EXTERNAL_TASKS]
     return tests, pd.DataFrame(rows)[FAMILY_SCOPE + FAMILY_KEYS]
+
+
+# The complete January families of the protocol for the sensors that have a January task, whatever runs exist.
+# Names of merged runs (make_report --as / --picks): ag_patchtst_tuned and ag_direct_tabular_tuned (the F3 comparators
+# picked on validation for the stations and the halls), dt_tuned_stations96 and dt_tuned_sun (F6-DT),
+# chronos2_ft_tuned (F7), qwen3_picked and qwen3_d0 (F4c). F6-N belongs to the padded neighbour report.
+JANUARY_LLM_SENSORS = ("STUTZERBACH_WEATHER_STATION", "EISHALLE")
+
+
+def january_plan(tasks: dict[str, SensorTask], snapshot_id: str) -> tuple[list[FamilyTest], pd.DataFrame]:
+    stations = [name for name, task in tasks.items() if task.kind == "regular"]
+    halls = [name for name, task in tasks.items() if task.kind == "visitors"]
+    llm = [name for name in JANUARY_LLM_SENSORS if name in tasks]
+    everywhere = [*stations, *halls]
+    mask = "mask0_chronos2_recent_t0.3"
+    design = [(FamilyTest("F1", m, "28d", "ag_snaive96", "28d"), everywhere) for m in PRIMARY_TSFMS]
+    design += [(FamilyTest("F2", "chronos2", "28d", m, "28d"), everywhere) for m in PRIMARY_TSFMS[1:]]
+    design += [(FamilyTest("F3", "chronos2", "28d", m, "28d"), where) for m, where in (
+        ("sf_mstl_arima", everywhere), ("ag_savg672", everywhere), ("ag_patchtst_tuned", stations),
+        ("ag_direct_tabular_tuned", halls))]
+    design += [(FamilyTest("F4", "chronos2", "28d", "llmtime_mistral7b", "14d"), llm),
+               (FamilyTest("F4c", "qwen3_picked", "14d", "qwen3_d0", "14d"), llm),
+               (FamilyTest("F4c", "chronos2", "28d", "qwen3_picked", "14d"), llm),
+               (FamilyTest("F5", mask, "28d", "chronos2", "28d"), halls),
+               (FamilyTest("F5", "ag_direct_tabular+cal", "28d", mask, "28d"), halls)]
+    design += [(FamilyTest("F6", "chronos2+stations", c, "chronos2", c), stations) for c in ("28d", "1d")]
+    design += [(FamilyTest("F6-DT", "dt_tuned_stations96", c, "dt_tuned_sun", c), stations) for c in ("28d", "14d")]
+    design += [(FamilyTest("F6-S", "chronos2+stations", c, "chronos2+sun", c), stations) for c in ("28d", "1d")]
+    design += [(FamilyTest("F7", "chronos2_ft_tuned", "28d", "chronos2", "28d"), everywhere)]
+    rows = [{"population": "SensBee", "snapshot_id": snapshot_id, "period": "test", "sensor": sensor, **vars(test),
+             "horizon_steps": HORIZON} for test, where in design for sensor in where]
+    return [test for test, where in design if where], pd.DataFrame(rows)[FAMILY_SCOPE + FAMILY_KEYS]
+
+
+# January test seeds are fixed before aggregation. Check both the source and the selected name.
+def _required_seeds(model: str) -> set[int]:
+    name = model_family(model).removesuffix("_tuned")
+    return set(range(5)) if name in ("ag_patchtst", "ag_deepar", "chronos2_ft") else {0}
 
 
 # Reads each run's run.json and metrics.csv.
@@ -108,7 +155,7 @@ def fx_plan() -> tuple[list[FamilyTest], pd.DataFrame]:
 # - different configs on disjoint sensors, e.g. a tuned model whose configs were picked per sensor on validation, or
 # - seeds of one config (same run model name, distinct seeds) on the same sensors and origins. Their per-origin metrics
 #   are averaged over the seeds (average_seeds), so every table sees one loss per origin.
-# Every config of a merged model must have the same seeds (a forgotten seed folder is refused).
+# For January tests, withhold sensors with missing seeds before pooling. Other merges require identical seed sets.
 # sensors (run folder → sensors) keeps only those sensors of a run, e.g. the sensors that picked a pooled run; the
 # others are dropped from its metrics, counts and forecasts. A kept sensor the run doesn't have is refused.
 # The merged record lists every source run ("sources"), folder ("dirs"), source run with its seed and kept counts
@@ -122,12 +169,13 @@ def load_runs(run_dirs: list[Path], aliases: Optional[dict[str, str]] = None,
     for run_dir in run_dirs:
         record = json.loads((Path(run_dir) / "run.json").read_text())
         record.setdefault("task_set", "october")
-        same = (record["snapshot"], record["period"], record["settings"], record["task_set"])
+        same = (record["snapshot"], record["period"], record["settings"], record["task_set"],
+                (record.get("outages") or {}).get("sha256"))
         if first is None:
             first = same
         elif same != first:
-            raise ValueError(f"RUN {record['run_id']} DIFFERS IN SNAPSHOT, PERIOD, SETTINGS OR TASK SET from the first "
-                             f"run")
+            raise ValueError(f"RUN {record['run_id']} DIFFERS IN SNAPSHOT, PERIOD, SETTINGS, TASK SET OR OUTAGE FILE "
+                             f"from the first run")
         keep = sensors.get(str(Path(run_dir)))
         dropped = []
         if keep is not None:
@@ -169,6 +217,19 @@ def load_runs(run_dirs: list[Path], aliases: Optional[dict[str, str]] = None,
         by_config = {}
         for source in record["runs"]:
             by_config.setdefault(source["model"], set()).add(source["seed"])
+        if record["task_set"] == "january" and record["period"] == "test":
+            missing = {}
+            for source in record["runs"]:
+                config = source["model"]
+                expected = _required_seeds(config) | _required_seeds(model)
+                supplied = by_config[config]
+                if type(source["seed"]) is not int or supplied - expected:
+                    raise ValueError(f"UNEXPECTED SEED FOR {config}: {supplied}, EXPECTED {expected}")
+                if expected - supplied:
+                    missing.update({s: sorted(expected - supplied) for s in source["counts"]})
+            record["missing_seeds"] = missing
+            record["seeds"] = sorted(set.union(*by_config.values()))
+            continue
         if len({frozenset(seeds) for seeds in by_config.values()}) > 1:
             raise ValueError(f"CONFIGS MERGED AS {model} HAVE DIFFERENT SEEDS "
                              f"{ {config: sorted(seeds) for config, seeds in by_config.items()} }")
@@ -184,14 +245,18 @@ def _read_metrics(source: dict) -> pd.DataFrame:
 
 # Per-origin mean over the seeds of each model with more than one seed: one row per (sensor, context, origin,
 # horizon), every metric averaged. An origin that failed in any seed is "failed" with empty metrics (never imputed);
-# else "fallback" if any seed fell back. Models with one seed keep their rows unchanged. The seeds of one config must
+# else "fallback" if any seed fell back. Complete one-seed models keep their rows unchanged. The seeds of one config must
 # have the same (sensor, context, origin, horizon) rows. Drops load_runs' "seed" and "config" columns.
 def average_seeds(metrics: pd.DataFrame, records: dict[str, dict]) -> pd.DataFrame:
     keys = ["sensor", "context", "origin", "horizon_steps"]
     out = []
     for model, record in records.items():
         rows = metrics[metrics["model"] == model]
-        if len(record["seeds"]) > 1:
+        if "missing_seeds" in record:
+            if rows.duplicated(["config", "seed", *keys]).any():
+                raise ValueError(f"DUPLICATE JANUARY SEED ROW FOR {model}")
+            rows = rows[~rows.sensor.isin(record["missing_seeds"])]
+        if len(record["seeds"]) > 1 and len(rows):
             per_key = rows.groupby(["config", *keys]).size()
             if (per_key != len(record["seeds"])).any():
                 raise ValueError(f"SEEDS MERGED AS {model} DIFFER IN ORIGINS")
@@ -253,14 +318,14 @@ def cells(metrics: pd.DataFrame, records: dict[str, dict]) -> pd.DataFrame:
     return out
 
 
-# The spread over seeds: for each model with more than one seed, every seed's own cell means of MASE, SQL and COV80
+# The spread over seeds: for each multi-seed model (including incomplete sets), each seed's MASE, SQL and COV80
 # per sensor, context and horizon (origins that didn't fail; with common_origins only the kept pairs).
 # Probabilistic metrics are NaN for point-only models.
 def seed_cells(records: dict[str, dict], keep: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     columns = ["model", "seed", "sensor", "context", "horizon_steps", "MASE", "SQL", "COV80", "n_origins"]
     frames = []
     for model, record in records.items():
-        if len(record["seeds"]) < 2:
+        if len(record["seeds"]) < 2 and not record.get("missing_seeds"):
             continue
         for source in record["runs"]:
             metrics = _read_metrics(source)
@@ -347,10 +412,13 @@ def skill(relative_table: pd.DataFrame, tasks: dict[str, SensorTask]) -> pd.Data
 # One Diebold–Mariano row for a model's per-origin losses `a` against `b` (both indexed by origin), with `row` as its
 # labels. The values are empty, with a note, when the origins don't pair, an origin failed, or the losses are identical.
 # The primary test uses statsmodels' lag rule max(DM_HORIZON - 1, ceil(n^(1/3))); "_28" is the same test with
-# DM_LONG_LAGS lags (protocol P2).
+# DM_LONG_LAGS lags (protocol P2). "_ewc" is the primary test since the protocol entry of 2026-12-23
+# (benchmark/inference.py), with its own note.
 def _dm_row(a: pd.Series, b: pd.Series, row: dict) -> dict:
     from statsmodels.tsa.api import diebold_mariano_test
-    empty = {"statistic_28": np.nan, "pvalue_28": np.nan, "lags_28": np.nan}
+    primary = ewc(a, b)
+    cosine = {f"{key}_ewc": primary[key] for key in ("statistic", "pvalue", "terms", "note")}
+    empty = {"statistic_28": np.nan, "pvalue_28": np.nan, "lags_28": np.nan, **cosine}
     if set(a.index) != set(b.index) or a.isna().any() or b.isna().any():
         return {**row, "statistic": np.nan, "pvalue": np.nan, "lags": np.nan, "mean_loss_difference": np.nan,
                 "note": "unpaired or failed origins", **empty}
@@ -360,10 +428,10 @@ def _dm_row(a: pd.Series, b: pd.Series, row: dict) -> dict:
                 "mean_loss_difference": float((a - b).mean()), "note": "identical losses", **empty}
     results = [diebold_mariano_test(np.zeros(len(a)), a.to_numpy(), b.to_numpy(), criterion=lambda y, f: f,
                                     horizon=DM_HORIZON, harvey_adj=True, lags=lags) for lags in (None, DM_LONG_LAGS)]
-    primary, long = results
-    return {**row, "statistic": float(primary.statistic), "pvalue": float(primary.pvalue), "lags": int(primary.lags),
+    short, long = results
+    return {**row, "statistic": float(short.statistic), "pvalue": float(short.pvalue), "lags": int(short.lags),
             "mean_loss_difference": float((a - b).mean()), "note": "", "statistic_28": float(long.statistic),
-            "pvalue_28": float(long.pvalue), "lags_28": int(long.lags)}
+            "pvalue_28": float(long.pvalue), "lags_28": int(long.lags), **cosine}
 
 
 # Diebold–Mariano test of a model against the reference on per-origin losses of one sensor
@@ -510,8 +578,9 @@ def holm(pvalues: pd.Series) -> tuple[pd.Series, pd.Series]:
 # - the mean MASE difference (model − against) with its 95 % intervals from the 7-day block bootstrap ("_block7",
 #   the effect-size interval of protocol P2) and the single-day bootstrap, and the difference relative to the other
 #   model's mean MASE;
-# - Holm's correction of the MAE p-values within each family, for the primary lags and for DM_LONG_LAGS ("_28"),
-#   and the bandwidth wording of the two decisions.
+# - the 95 % EWC interval of the MASE difference ("_ewc"), the primary one;
+# - Holm's correction of the MAE p-values within each family, separately for the EWC test ("_ewc"), the short lags and
+#   DM_LONG_LAGS ("_28"). "verdict" is the primary wording (EWC), "bandwidth" the wording of the two lag settings.
 # A negative difference or statistic means the model's loss is lower.
 def family_tests(metrics: pd.DataFrame, records: dict[str, dict], tests: list[FamilyTest],
                  planned: Optional[pd.DataFrame] = None) -> pd.DataFrame:
@@ -523,7 +592,7 @@ def family_tests(metrics: pd.DataFrame, records: dict[str, dict], tests: list[Fa
         if len(identities) != 1:
             raise ValueError("MIXED FAMILY RESULT SCOPE")
         task_set, snapshot_id, period = identities.pop()
-        scope = {"population": "DWD" if task_set == "external" else "SensBee",
+        scope = {"population": "DWD" if task_set.startswith("external") else "SensBee",
                  "snapshot_id": snapshot_id, "period": period}
     out = []
     for test in tests:
@@ -537,6 +606,9 @@ def family_tests(metrics: pd.DataFrame, records: dict[str, dict], tests: list[Fa
                                 ["sensor", "origin"])[loss])
         own, other = losses["MAE"]
         sensors = sorted(set(own.index.get_level_values("sensor")) & set(other.index.get_level_values("sensor")))
+        if scope:  # a merged model may have runs on sensors where the plan names another comparator
+            wanted = (planned[list(vars(test))] == pd.Series(vars(test))).all(axis=1)
+            sensors = [s for s in sensors if s in set(planned.loc[wanted, "sensor"])]
         for sensor in sensors:
             label = {**scope, **vars(test), "sensor": sensor, "horizon_steps": h}
             row = _dm_row(own.loc[sensor], other.loc[sensor], {**label, "n_origins": len(own.loc[sensor])})
@@ -550,13 +622,21 @@ def family_tests(metrics: pd.DataFrame, records: dict[str, dict], tests: list[Fa
                 diff = a - b.loc[a.index]
                 mean, low, high = day_bootstrap(diff)
                 _, low7, high7 = block_bootstrap(diff)
+                effect = ewc(a, b)
                 row.update({"MASE_difference": mean, "MASE_difference_low": low, "MASE_difference_high": high,
                             "MASE_relative_difference": mean / float(b.mean()) if b.mean() else np.nan,
                             "interval_excludes_0": bool(low > 0 or high < 0),
                             "MASE_difference_low_block7": low7, "MASE_difference_high_block7": high7,
-                            "interval_excludes_0_block7": bool(low7 > 0 or high7 < 0)})
+                            "interval_excludes_0_block7": bool(low7 > 0 or high7 < 0),
+                            "MASE_difference_low_ewc": effect["low"], "MASE_difference_high_ewc": effect["high"]})
             out.append(row)
-    return correct_families(pd.DataFrame(out), planned)
+    table = correct_families(pd.DataFrame(out), planned)
+    if planned is not None:
+        for model, record in records.items():
+            for sensor, missing in record.get("missing_seeds", {}).items():
+                affected = (table.model.eq(model) | table.against.eq(model)) & table.sensor.eq(sensor)
+                table.loc[affected, "note"] = f"missing seeds for {model}: {missing}"
+    return table
 
 
 # Restore absent keys before either Holm correction. A plan describes one verified population and period.
@@ -572,8 +652,8 @@ def correct_families(table: pd.DataFrame, planned: Optional[pd.DataFrame] = None
                 or planned[keys].isna().any().any() or planned.duplicated(keys).any()):
             raise ValueError("EMPTY, INCOMPLETE OR DUPLICATE FAMILY PLAN")
         if table.empty:
-            table = pd.DataFrame(columns=[*keys, "n_origins", "note", "pvalue", "pvalue_28"]).astype(
-                {"pvalue": float, "pvalue_28": float})
+            table = pd.DataFrame(columns=[*keys, "n_origins", "note", "pvalue", "pvalue_28", "pvalue_ewc"]).astype(
+                {"pvalue": float, "pvalue_28": float, "pvalue_ewc": float})
         if not set(keys).issubset(table) or table[keys].isna().any().any():
             raise ValueError("INCOMPLETE FAMILY RESULT KEY")
         if table.duplicated(keys).any():
@@ -589,7 +669,7 @@ def correct_families(table: pd.DataFrame, planned: Optional[pd.DataFrame] = None
         table["available"] = table[["pvalue", "pvalue_28"]].notna().all(axis=1)
         table.loc[~table["available"] & table["note"].eq(""), "note"] = "uncomputable DM test"
     if len(table):
-        for suffix in ("", "_28"):
+        for suffix in [s for s in ("", "_28", "_ewc") if f"pvalue{s}" in table]:
             table[f"pvalue_holm{suffix}"], table[f"significant_holm{suffix}"] = np.nan, False
             for _, rows in table.groupby("family"):
                 adjusted, significant = holm(rows[f"pvalue{suffix}"])
@@ -599,6 +679,10 @@ def correct_families(table: pd.DataFrame, planned: Optional[pd.DataFrame] = None
                                                                       table["significant_holm_28"])]
         if planned is not None:
             table.loc[~table["available"], "bandwidth"] = "unavailable"
+        if "pvalue_ewc" in table:
+            effects = table.get("mean_loss_difference", pd.Series(np.nan, index=table.index))
+            table["verdict"] = [verdict(bool(s), d, bool(ok)) for s, d, ok in zip(
+                table["significant_holm_ewc"], effects, table["pvalue_ewc"].notna())]
     return table
 
 
@@ -677,6 +761,10 @@ def forecast_tables(records: dict[str, dict], metrics: pd.DataFrame, tasks: dict
             frame = pd.read_csv(Path(source["dir"]) / "forecasts.csv.gz", parse_dates=["origin"])
             forecasts.append(frame[frame["sensor"].isin(source["counts"])].assign(run=source["run_id"]))
         forecasts = pd.concat(forecasts, ignore_index=True)
+        if record.get("missing_seeds"):
+            forecasts = forecasts[~forecasts.sensor.isin(record["missing_seeds"])]
+            if forecasts.empty:
+                continue
         forecasts = forecasts[forecasts["status"] != "failed"]
         if keep is not None:
             forecasts = forecasts.merge(keep, on=["sensor", "origin"])
@@ -802,18 +890,26 @@ def _family_table(family_table: pd.DataFrame) -> str:
     if not len(family_table):
         return "# Test families\n\nNo family test has both of its models in this report.\n"
     columns = ["family", "model", "context", "against", "against_context", "sensor", "n_origins",
-               "mean_loss_difference", "pvalue", "pvalue_holm", "significant_holm", "pvalue_28", "pvalue_holm_28",
+               "mean_loss_difference", "pvalue_ewc", "pvalue_holm_ewc", "verdict", "MASE_difference_low_ewc",
+               "MASE_difference_high_ewc", "pvalue", "pvalue_holm", "significant_holm", "pvalue_28", "pvalue_holm_28",
                "bandwidth", "MASE_difference", "MASE_difference_low_block7", "MASE_difference_high_block7",
                "MASE_difference_low", "MASE_difference_high", "note"]
     if "available" in family_table:
         columns += ["available", "significant_holm_28"]
     table = family_table[[c for c in columns if c in family_table]]
-    scope = "exploratory FX" if "available" in family_table else "frozen protocol F1-F7"
+    scope = "frozen protocol F1-F7"
+    if "available" in family_table:
+        missing = int((~family_table["available"].astype(bool)).sum())
+        scope = ("exploratory FX" if set(family_table["family"]) == {"FX"} else
+                 f"complete January plan, {len(family_table)} positions, {missing} unavailable")
     return (f"# Test families ({scope}; Holm within each family, alpha 0.05)\n\n"
-            "DM on per-origin MAE at 24 h with statsmodels' lag rule (pvalue) and with "
-            f"{DM_LONG_LAGS} lags (pvalue_28, 7 days of origins); \"robust\" = significant after Holm under both "
-            "(protocol P2). MASE difference = model − against, with 95 % intervals from a circular bootstrap over "
-            f"blocks of {BLOCK_DAYS} Berlin calendar days (_block7, the effect-size interval) and over single Berlin "
+            "Primary: the equal-weighted cosine test on per-origin MAE at 24 h (_ewc, protocol entry of 2026-12-23). "
+            "\"Robust\" in the verdict means significant after Holm under this test; its 95 % interval is _low_ewc to "
+            "_high_ewc.\n\n"
+            "Sensitivity: DM with statsmodels' lag rule (pvalue) and with "
+            f"{DM_LONG_LAGS} lags (pvalue_28, 7 days of origins); the bandwidth column says \"robust\" when significant "
+            "after Holm under both. MASE difference = model − against, with 95 % intervals from a circular bootstrap over "
+            f"blocks of {BLOCK_DAYS} Berlin calendar days (_block7) and over single Berlin "
             f"days ({BOOTSTRAP_SAMPLES} resamples each). Negative = the model is better.\n\n"
             f"{_markdown(table)}\n")
 
@@ -873,9 +969,9 @@ def summary_markdown(cell_table: pd.DataFrame, skill_table: pd.DataFrame, record
 # Check each full grid before the model-level intersection can hide a missing context, horizon or origin.
 # The common set must also equal each planned pair's own intersection, even for the short-context test.
 def _check_fx_inputs(records: dict[str, dict], metrics: pd.DataFrame, snapshot: Path,
-                     tests: list[FamilyTest], plan: pd.DataFrame) -> None:
+                     tests: list[FamilyTest], plan: pd.DataFrame, tasks: dict[str, SensorTask]) -> None:
     first = next(iter(records.values()))
-    if first["task_set"] != "external" or first["period"] != "test":
+    if first["task_set"] not in ("external", "external_january") or first["period"] != "test":
         raise ValueError("FX REQUIRES EXTERNAL TEST RUNS")
     if 28 not in records.get("ag_snaive96", {}).get("context_days", []):
         raise ValueError("FX REQUIRES ag_snaive96 AT 28d FOR RELATIVE SCORES")
@@ -886,7 +982,7 @@ def _check_fx_inputs(records: dict[str, dict], metrics: pd.DataFrame, snapshot: 
         raise ValueError("FX SNAPSHOT MANIFEST MISMATCH")
     grids = {}
     for model, record in records.items():
-        if set(record["counts"]) - set(EXTERNAL_TASKS) or record.get("origin_stride", 1) != 1 or _oracle(record):
+        if set(record["counts"]) - set(tasks) or record.get("origin_stride", 1) != 1 or _oracle(record):
             raise ValueError(f"INVALID FX RUN {model}")
         rows = metrics[metrics["model"] == model]
         contexts = [f"{d}d" for d in record["context_days"]]
@@ -896,7 +992,7 @@ def _check_fx_inputs(records: dict[str, dict], metrics: pd.DataFrame, snapshot: 
                 or ledger["valid"].dtype != bool):
             raise ValueError(f"INVALID FX ORIGIN LEDGER FOR {model}")
         for sensor, counts in record["counts"].items():
-            task = EXTERNAL_TASKS[sensor]
+            task = tasks[sensor]
             declared = record.get("tasks", {}).get(sensor)
             if declared is not None and (declared.get("test_start"), declared.get("test_end")) != (
                     task.test_start, task.test_end):
@@ -913,7 +1009,7 @@ def _check_fx_inputs(records: dict[str, dict], metrics: pd.DataFrame, snapshot: 
                     or not actual.is_unique or len(expected.difference(actual))):
                 raise ValueError(f"INCOMPLETE FX GRID FOR {model} ON {sensor}")
             grids[model, sensor] = origins
-    for sensor in EXTERNAL_TASKS:
+    for sensor in tasks:
         if not all((m, sensor) in grids for m in records):
             continue  # common_origins drops the station. Its planned rows will be unavailable.
         common = set.intersection(*(grids[m, sensor] for m in records))
@@ -930,6 +1026,9 @@ def _check_fx_inputs(records: dict[str, dict], metrics: pd.DataFrame, snapshot: 
 # snapshot_dir: the runs' snapshot, for the open-slot coverage of the halls (refused if its id differs).
 # aliases: run folder → model name, to report several runs (configs or seeds) as one model; sensors: run folder →
 # the sensors it keeps (load_runs, picked_runs).
+# january: use the complete January plan (january_plan) as the families. Every planned position stays in the table and
+# in the corrections, also without a run.
+# outages: required for either January task set. Its bytes must match the source runs and reproduce the supplied tasks.
 # picks: model name → the validation picks file its aliases and sensors came from (recorded with its SHA-256).
 # Returns the folder.
 def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int],
@@ -937,7 +1036,7 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
                 common: bool = False, families: Optional[list[FamilyTest]] = None,
                 snapshot_dir: Optional[Path] = None, aliases: Optional[dict[str, str]] = None,
                 sensors: Optional[dict[str, list[str]]] = None, picks: Optional[dict[str, Path]] = None,
-                fx: bool = False) -> Path:
+                fx: bool = False, january: bool = False, outages: Path | OutageFile | None = None) -> Path:
     tasks = TASKS if tasks is None else tasks
     started = datetime.now(timezone.utc)
     report_dir = Path(out_root) / (report_id or f"{started:%Y-%m-%dT%H%M%SZ}_report")
@@ -945,14 +1044,31 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
         raise FileExistsError(f"{report_dir} EXISTS; reports are never overwritten")
     planned, manifest, metadata = None, None, {}
     if fx:
-        if (tasks != EXTERNAL_TASKS or not common or snapshot_dir is None or families is not None
+        if (set(tasks) != set(EXTERNAL_TASKS) or not common or snapshot_dir is None or families is not None
                 or aliases or sensors or picks or reference != ("ag_snaive96", 28)):
             raise ValueError("FX REQUIRES EXTERNAL TASKS, SNAPSHOT, COMMON ORIGINS AND THE FIXED DESIGN")
-        families, planned = fx_plan()
+        later = tasks != EXTERNAL_TASKS
+        if later and {task.test_start for task in tasks.values()} != {CONFIRM_START}:
+            raise ValueError("FX REQUIRES THE OCTOBER OR THE JANUARY WINDOWS")
+        identity = json.loads((Path(snapshot_dir) / MANIFEST_NAME).read_text())["snapshot_id"]
+        families, planned = fx_plan(identity if later else FX_OCTOBER)
+    if january:
+        if fx or common or snapshot_dir is None or families is not None or reference != ("ag_snaive96", 28):
+            raise ValueError("THE JANUARY PLAN REQUIRES THE SNAPSHOT AND NO OTHER FAMILY OPTIONS")
+        identity = json.loads((Path(snapshot_dir) / MANIFEST_NAME).read_text())["snapshot_id"]
+        families, planned = january_plan(tasks, identity)
+    if planned is not None:
         manifest = planned.to_csv(index=False).encode()
     records, metrics = load_runs(run_dirs, aliases, sensors)
+    first = next(iter(records.values()))
+    if first["task_set"] in LATER_SETS:
+        outages = read_outages(outages)
+        outages.verify(first)  # load_runs requires the same digest on every source.
+        if snapshot_dir is None or tasks != resolve(first["task_set"], snapshot_dir, outages)[0]:
+            raise ValueError("REPORT TASKS DO NOT MATCH THE SNAPSHOT AND OUTAGE FILE")
+        metadata["outages"] = first["outages"]
     if fx:
-        _check_fx_inputs(records, metrics, snapshot_dir, families, planned)
+        _check_fx_inputs(records, metrics, snapshot_dir, families, planned, tasks)
         metrics = metrics.sort_values(["origin", "context"], kind="stable")
     keep = None
     if common:
@@ -984,11 +1100,18 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
         family_table.to_csv(report_dir / "families.csv", index=False)
     n_common = None if keep is None else len(keep)
     summary = summary_markdown(cell_table, skill_table, records, reference, n_common, tasks, family_table)
+    if january:
+        (report_dir / "family_manifest.csv").write_bytes(manifest)
+        usable = int((family_table["verdict"] != "incomplete").sum())
+        metadata.update({"task_set": "january", "missing_seeds": {
+            m: r["missing_seeds"] for m, r in records.items() if r.get("missing_seeds")}, "plan": {
+            "manifest_sha256": hashlib.sha256(manifest).hexdigest(), "planned": len(planned), "computed": usable,
+            "unavailable": len(planned) - usable}})
     if fx:
         (report_dir / "family_manifest.csv").write_bytes(manifest)
         available = int(family_table["available"].sum())
-        metadata = {"task_set": "external", "fx": {"manifest_sha256": hashlib.sha256(manifest).hexdigest(),
-                    "planned": len(planned), "computed": available, "unavailable": len(planned) - available}}
+        metadata.update({"task_set": first["task_set"], "fx": {"manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+                    "planned": len(planned), "computed": available, "unavailable": len(planned) - available}})
         summary = ("# DWD external replication (exploratory FX)\n\n"
                    "Based on data from Deutscher Wetterdienst, averaged over individual values (CC BY 4.0). "
                    "Another network in the same region and weeks as SensBee. The stations bundle includes solar "
@@ -996,7 +1119,6 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
                    f"Both Holm corrections include {len(planned)} planned contrasts. "
                    f"{available} have both DM tests. Full-run counts are in failures.csv.\n\n" + summary)
     (report_dir / "summary.md").write_text(summary)
-    first = next(iter(records.values()))
     (report_dir / "report.json").write_text(json.dumps({
         **metadata, "report_id": report_dir.name, "runs": {m: r["run_id"] for m, r in records.items()},
         "merged": {m: r["sources"] for m, r in records.items() if len(r["sources"]) > 1},
@@ -1005,6 +1127,7 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
         "picks": {m: {"file": str(path), "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
                   for m, path in (picks or {}).items()},
         "snapshot": first["snapshot"], "period": first["period"], "reference": list(reference),
+        "ewc": {"scale": EWC_SCALE, "level": EWC_LEVEL, "primary": True},
         "dm": {"horizon": DM_HORIZON, "harvey_adj": True, "long_lags": DM_LONG_LAGS}, "common_origins": n_common,
         "families": None if families is None else [vars(test) for test in families],
         "holm_alpha": ALPHA, "bootstrap": {"samples": BOOTSTRAP_SAMPLES, "seed": BOOTSTRAP_SEED, "unit": "Berlin day"},

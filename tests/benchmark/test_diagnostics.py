@@ -3,13 +3,15 @@
 # - the error by origin hour
 # - the check that the reference repeats the last observed day
 
+import dataclasses
 import math
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from benchmark.diagnostics import hour_table, reference_last_day_difference, shape_table
+from benchmark.diagnostics import hour_table, reference_last_day_difference, shape_table, stream_silences
+from benchmark.tasks import SensorTask
 
 ORIGIN = pd.Timestamp("2026-02-02 00:00")
 
@@ -74,3 +76,37 @@ def test_reference_repeats_the_last_day():
 
     assert reference_last_day_difference(exact, series) == {"W": 0.0}
     assert reference_last_day_difference(shifted, series) == {"W": 0.5}
+
+
+# A hall open 06:00-20:00 UTC every day, without events at night. One silent stretch on an ordinary day.
+def _hall_with_silence(start: str, end: str) -> pd.DataFrame:
+    times = pd.date_range("2026-10-01", "2026-12-20", freq="15min", inclusive="left")
+    times = times[(times.hour >= 6) & (times.hour < 20)]
+    times = times[(times < pd.Timestamp(start)) | (times >= pd.Timestamp(end))]
+    return pd.DataFrame({"created_at": times, "visitors_total": 5.0})
+
+
+# The fill rule turns a silence into zeros, so only the raw stream shows it. Nights and short pauses are ordinary.
+def test_a_long_silence_in_open_hours_is_found_and_marked_when_listed():
+    task = SensorTask("visitors_total", "MAX", "visitors", "2026-11-10", "2026-12-20")
+    period = pd.Timestamp("2026-11-10"), pd.Timestamp("2026-12-20")
+    found = stream_silences(_hall_with_silence("2026-12-01 08:00", "2026-12-02 09:00"), task, *period)
+    assert len(found) == 1 and not found.listed[0]
+    assert (found.start[0], found.end[0]) == (pd.Timestamp("2026-12-01 08:00"), pd.Timestamp("2026-12-02 09:00"))
+    # 08:00-20:00 and 06:00-09:00, plus the two hours the fill rule carries the last count past each closing.
+    assert found.open_slots[0] == 4 * (12 + 2 + 3) and found.hours[0] == 25
+    known = dataclasses.replace(task, exclusions=(("2026-12-01 08:00", "2026-12-02 09:00", "outage"),))
+    assert stream_silences(_hall_with_silence("2026-12-01 08:00", "2026-12-02 09:00"), known, *period).listed.all()
+    assert stream_silences(_hall_with_silence("2026-12-01 08:00", "2026-12-01 13:30"), task, *period).empty
+
+
+# A short overlap must not suppress the warning. Adjacent entries can jointly explain a silence.
+def test_partial_outage_still_warns():
+    start, split, end = "2026-12-01 08:00", "2026-12-01 08:15", "2026-12-02 09:00"
+    raw = _hall_with_silence(start, end)
+    period = pd.Timestamp("2026-11-10"), pd.Timestamp("2026-12-20")
+    task = SensorTask("visitors_total", "MAX", "visitors", "2026-11-10", "2026-12-20",
+                      exclusions=((start, split, "first"),))
+    assert not stream_silences(raw, task, *period).listed.item()
+    complete = dataclasses.replace(task, exclusions=((split, end, "rest"), *task.exclusions))
+    assert stream_silences(raw, complete, *period).listed.item()

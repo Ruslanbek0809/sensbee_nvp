@@ -77,7 +77,7 @@ def test_season_map():
     assert result.iloc[0].roster == "S" and result.iloc[0].difference_skill_better == 0
 
 
-# Both lag columns retain all sixty positions, including a non-estimable long lag.
+# All three columns retain all sixty positions, including a non-estimable long lag. The verdict follows EWC alone.
 def test_season_family():
     pytest.importorskip("statsmodels")
     from statsmodels.tsa.api import diebold_mariano_test
@@ -95,13 +95,17 @@ def test_season_family():
     for x in (a, a+1, a*np.nan):
         assert np.isnan(c.dm(x, a, 4)["pvalue"])
     assert c.dm(a*1e-200+1., b, 4)["reason"]
-    observations = [(keys[i], dict(pvalue=p, pvalue_28=q, mean_MAE_difference=sign))
-                    for i, (p, q, sign) in enumerate([(.0001, .0002, -1), (.0003, np.nan, -1),
-                                                     (.0004, .0001, 1), (.0005, .5, 1), (.3, .2, 1)])]
+    observations = [(keys[i], dict(pvalue=p, pvalue_28=q, pvalue_ewc=e, mean_MAE_difference=sign))
+                    for i, (p, q, e, sign) in enumerate([(.0001, .0002, .3, -1), (.0003, np.nan, .0001, -1),
+                                                        (.0004, .0001, np.nan, 1), (.0005, .5, .0002, 1),
+                                                        (.3, .2, .002, 1)])]
     result = c.correct(keys, observations[::-1])
     assert len(result) == 60 and result.holm.iloc[:3].tolist() == pytest.approx([.006, .0177, .0232])
-    assert result.verdict[:5].tolist() == ["robust favorable", "incomplete", "robust contrary",
-                                           "bandwidth-sensitive", "inconclusive"]
+    assert result.verdict_bandwidth[:5].tolist() == ["robust favorable", "incomplete", "robust contrary",
+                                                     "bandwidth-sensitive", "inconclusive"]
+    assert result.verdict[:5].tolist() == ["inconclusive", "robust favorable", "incomplete", "robust contrary",
+                                           "inconclusive"]
+    assert result.verdict[5:].eq("incomplete").all()
     assert np.isnan(result.holm_28[1]) and result.holm.iloc[5:].isna().all()
     # The daily reference has an extra issue. Its hits cannot enter this grid comparison.
     key = keys[0]
@@ -213,7 +217,7 @@ def test_season_degenerate_intervals(effect, offset):
         return c.inference([key], plan, cells).iloc[0], c.score(x, y, 96, y)
 
     formal, seasonal = compare(a)
-    assert pd.isna(formal.get("equivalence")), formal.to_dict()
+    assert pd.isna(formal.get("equivalence_block7")), formal.to_dict()
     for row in (formal, seasonal):
         assert row["delta_MASE"] == pytest.approx(effect)
         assert row["small"] == (effect < .02)
@@ -225,7 +229,7 @@ def test_season_degenerate_intervals(effect, offset):
 
     # A small but resolvable trend must still support both decisions.
     formal, seasonal = compare(a + np.linspace(-1e-10, 1e-10, len(idx)))
-    assert formal.equivalence == ("supported" if effect < .02 else "contrary")
+    assert formal.equivalence_block7 == ("supported" if effect < .02 else "contrary")
     for row in (formal, seasonal):
         assert not row["interval_note"] and not row["interval_note_day"]
         assert row["direction"] == row["direction_day"] == "higher"

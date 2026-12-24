@@ -45,7 +45,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from benchmark.models import LLMTIME, REFERENCE, ZERO_SHOT  # noqa: E402
 from benchmark.report import FamilyTest, default_families, load_runs, make_report, picked_runs  # noqa: E402
-from benchmark.tasks import TASK_SETS, task_set  # noqa: E402
+from benchmark.tasks import LATER_SETS, TASK_SETS, read_outages, task_set  # noqa: E402
 
 
 # "model@28d" → ("model", "28d").
@@ -65,9 +65,10 @@ def main() -> None:
                         help="only the (sensor, origin) pairs that every run evaluated")
     parser.add_argument("--snapshot", type=Path, help="the runs' snapshot, for the halls' open-slot coverage")
     parser.add_argument("--task-set", choices=(*TASK_SETS, "seasons"),
-                        help="the runs' task set (january and external require --snapshot)")
+                        help="the runs' task set (all but october require --snapshot)")
+    parser.add_argument("--outages", type=Path, help="the outage file the January runs used")
     parser.add_argument("--fx", action="store_true",
-                        help="only the planned October DWD test family (external, --common-origins)")
+                        help="only the planned DWD test family (external or external_january, --common-origins)")
     parser.add_argument("--as", dest="aliases", nargs="+", action="append", default=[], metavar="NAME RUN",
                         help="report the following run folders as one model NAME (repeatable)")
     parser.add_argument("--picks", nargs="+", action="append", default=[], metavar="NAME PICKS_CSV RUN",
@@ -75,10 +76,11 @@ def main() -> None:
                              "config in PICKS_CSV (repeatable)")
     parser.add_argument("--test", nargs=3, action="append", default=[], metavar=("FAMILY", "MODEL@CTX", "AGAINST@CTX"),
                         help="an extra family test chosen on validation (repeatable)")
-    parser.add_argument("--neighbours", choices=("solar", "padded"), help="fixed October weather comparisons")
-    parser.add_argument("--bundle", type=Path, help="historical comparison_long.csv for solar mode")
-    parser.add_argument("--peer-snapshot", type=Path, help="other October snapshot for the full padding gate")
-    parser.add_argument("--padded-lock", type=Path, help="verified padded release inventory")
+    parser.add_argument("--neighbours", choices=("solar", "padded"), help="fixed weather comparisons")
+    parser.add_argument("--bundle", type=Path, help="historical comparison_long.csv for the October solar mode")
+    parser.add_argument("--peer-snapshot", type=Path, help="the other network's snapshot for the full padding gate")
+    parser.add_argument("--peer-outages", type=Path, help="the other network's outage file (January)")
+    parser.add_argument("--padded-lock", type=Path, help="verified release inventory (padded mode, and every January neighbour report)")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.task_set == "seasons":
@@ -89,27 +91,40 @@ def main() -> None:
         print(build(args.snapshot, args.peer_snapshot, args.runs, args.out))
         return
     if args.neighbours:
-        if (args.task_set not in ("october", "external") or not args.snapshot or args.common_origins
+        later = args.task_set in LATER_SETS
+        if (args.task_set not in TASK_SETS or not args.snapshot or args.common_origins
                 or args.fx or args.test or args.aliases or args.picks):
-            parser.error("--neighbours requires explicit October or external inputs without generic report options")
-        if args.neighbours == "solar" and (not args.bundle or args.peer_snapshot or args.padded_lock):
-            parser.error("solar requires --bundle and excludes padded options")
+            parser.error("--neighbours requires an explicit task set and snapshot without generic report options")
+        if later != (args.outages is not None):
+            parser.error("--outages goes with a January task set, and every January neighbour report needs it")
+        if args.neighbours == "solar" and (args.peer_snapshot or args.peer_outages or later == bool(args.bundle)
+                                           or later != bool(args.padded_lock)):
+            parser.error("solar requires --bundle for October and --padded-lock for January, without padded options")
         if args.neighbours == "padded" and (args.bundle or not args.peer_snapshot or not args.padded_lock):
             parser.error("padded requires --peer-snapshot and --padded-lock without --bundle")
+        if args.neighbours == "padded" and later != (args.peer_outages is not None):
+            parser.error("--peer-outages goes with the January padded mode")
         from benchmark.neighbours import build
         directory = build(args.runs, args.out, args.snapshot, args.task_set, args.neighbours,
-                          args.bundle, args.peer_snapshot, args.padded_lock)
+                          args.bundle, args.peer_snapshot, args.padded_lock, args.outages, args.peer_outages)
         print((directory / "summary.md").read_text())
         print(f"REPORT WRITTEN to {directory}", file=sys.stderr)
         return
-    if args.bundle or args.peer_snapshot or args.padded_lock:
+    if args.bundle or args.peer_snapshot or args.padded_lock or args.peer_outages:
         parser.error("neighbour inputs require --neighbours")
     args.task_set = args.task_set or "october"
     if args.task_set != "october" and args.snapshot is None:
         parser.error(f"--task-set {args.task_set} requires --snapshot")
-    if args.fx and (args.task_set != "external" or not args.common_origins or args.test or args.aliases or args.picks):
+    if (args.task_set in LATER_SETS) != (args.outages is not None):
+        parser.error("--outages goes with a January task set, and every January report needs it")
+    january = args.task_set == "january"
+    if january and (args.test or args.common_origins):
+        parser.error("the January families are fixed: no --test and no --common-origins")
+    if args.fx and (args.task_set not in ("external", "external_january") or not args.common_origins or args.test or args.aliases or args.picks):
         parser.error("--fx requires external and --common-origins without --test, --as or --picks")
-    tasks, _ = task_set(args.task_set, args.snapshot)
+    if args.outages is not None:
+        args.outages = read_outages(args.outages)
+    tasks, _ = task_set(args.task_set, args.snapshot, args.outages)
     if any(len(group) < 2 for group in args.aliases):
         parser.error("--as needs a NAME and at least one run folder")
     if any(len(group) < 3 for group in args.picks):
@@ -129,12 +144,14 @@ def main() -> None:
         run_set = next(iter(records.values()))["task_set"]  # load_runs refuses runs of different task sets
         if run_set != args.task_set:
             parser.error(f"the runs are of task set {run_set}, not {args.task_set}: give --task-set {run_set}")
-        families = default_families(set(records), REFERENCE, {m: b.contexts for m, b in ZERO_SHOT.items()},
-                                    {m: b.contexts for m, b in LLMTIME.items()})
-        families += [FamilyTest(family, *_model_context(model), *_model_context(against))
-                     for family, model, against in args.test]
+        if not january:
+            families = default_families(set(records), REFERENCE, {m: b.contexts for m, b in ZERO_SHOT.items()},
+                                        {m: b.contexts for m, b in LLMTIME.items()})
+            families += [FamilyTest(family, *_model_context(model), *_model_context(against))
+                         for family, model, against in args.test]
     report_dir = make_report(runs, args.out, REFERENCE, tasks=tasks, common=args.common_origins, families=families,
-                             snapshot_dir=args.snapshot, aliases=aliases, sensors=sensors, picks=picks, fx=args.fx)
+                             snapshot_dir=args.snapshot, aliases=aliases, sensors=sensors, picks=picks, fx=args.fx,
+                             january=january, outages=args.outages)
     print((report_dir / "summary.md").read_text())
     print(f"REPORT WRITTEN to {report_dir}", file=sys.stderr)
 

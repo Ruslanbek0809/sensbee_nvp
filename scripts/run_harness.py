@@ -5,7 +5,9 @@
 # With --contexts, the validity rule also covers those context lengths, as in a run.
 # --task-set picks the tasks (benchmark/tasks.py): "october" (default, TASKS), "january", built from the snapshot
 # with the January hall rules (P1), or "external" (the DWD stations of an external-<until> snapshot,
-# scripts/snapshot_external.py). The January notes (hall reopenings, season ends, windows, sensors left out) are printed.
+# scripts/snapshot_external.py), or "external_january" (the same stations on the January period). The two January sets
+# need --outages, the dated outage file (benchmark/tasks.py:load_outages), for every run. A dry run works without it and
+# lists the halls' long silences in usually open hours, the candidates for that file. The January notes (hall reopenings, season ends, windows, sensors left out) are printed.
 #
 # Without --dry-run, one forecaster runs over the tasks. It writes raw forecasts, metrics and a run manifest to a new
 # folder under --out. Then it prints the mean metrics per sensor, context and horizon. The forecaster is one of:
@@ -65,6 +67,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from benchmark.bands import widened_forecaster  # noqa: E402
 from benchmark.covariates import COVARIATE_SETS  # noqa: E402
+from benchmark.diagnostics import stream_silences  # noqa: E402
 from benchmark.metrics import METRICS  # noqa: E402
 from benchmark.models import (  # noqa: E402
     BASELINES, FINETUNED, LLMTIME, MASKED, TRAINED, TUNED, ZERO_SHOT, library_versions,
@@ -73,7 +76,8 @@ from benchmark.models.chronos_models import short_target_forecaster  # noqa: E40
 from benchmark.runner import CHECK_FORECASTERS, SHORT_TARGET_DAYS, run, short_target_recipe  # noqa: E402
 from benchmark.snapshot import load_snapshot  # noqa: E402
 from benchmark.tasks import (  # noqa: E402
-    CONTEXT_DAYS, TASK_SETS, SensorTask, origin_table, target_series, task_set, validity_context_days,
+    CONTEXT_DAYS, LATER_SETS, TASK_SETS, SensorTask, origin_table, period_bounds, target_series, task_set,
+    read_outages, validity_context_days,
 )
 
 INVALID_REASONS = ("excluded", "short_history", "target_gap", "recent_gap", "low_coverage")
@@ -105,6 +109,19 @@ def dry_run(snapshot_dir: Path, tasks: dict[str, SensorTask], period: str,
             "exclusion_in_context": int(valid["exclusion_in_context"].sum()),
         })
     return pd.DataFrame(rows)
+
+
+# The unlisted long silences of each hall in the period, printed as JSON lines to stderr. Returns how many there are.
+def warn_silences(snapshot_dir: Path, tasks: dict[str, SensorTask], period: str) -> int:
+    frames, count = load_snapshot(snapshot_dir), 0
+    for name, task in tasks.items():
+        if task.kind == "visitors":
+            table = stream_silences(frames[name], task, *period_bounds(task, period))
+            for row in table[~table["listed"].astype(bool)].itertuples():
+                count += 1
+                print(json.dumps({"unlisted_silence": name, "start": str(row.start), "end": str(row.end),
+                                  "hours": row.hours, "usually_open_slots": row.open_slots}), file=sys.stderr)
+    return count
 
 
 # Include empty months and the complete ordered candidate fingerprint.
@@ -144,8 +161,9 @@ def main() -> None:
                         help="check forecaster, baseline, zero-shot, trained, fine-tuned or LLMTime model")
     parser.add_argument("--dry-run", action="store_true", help="list the origins per sensor and write nothing")
     parser.add_argument("--task-set", choices=(*TASK_SETS, "seasons"), default="october",
-                        help="the tasks: october (TASKS), january (built from the snapshot, hall rules P1) or "
-                             "external (the DWD stations)")
+                        help="the tasks: october (TASKS), january (built from the snapshot, hall rules P1), "
+                             "external (the DWD stations) or external_january")
+    parser.add_argument("--outages", type=Path, help="outage file of a January snapshot (required for its runs)")
     parser.add_argument("--sensors", nargs="+", help="default: every sensor of the task set")
     parser.add_argument("--period", choices=["test", "validation"], default="test")
     parser.add_argument("--contexts", nargs="+",
@@ -176,7 +194,15 @@ def main() -> None:
         allowed = baseline.contexts + baseline.extra_contexts
         if not set(requested) <= set(allowed):
             parser.error(f"{args.model} runs only on contexts {sorted(allowed)} (days)")
-    tasks, notes = task_set(args.task_set, args.snapshot)
+    later = args.task_set in LATER_SETS
+    if later and args.outages is None and not args.dry_run:
+        parser.error(f"--task-set {args.task_set} needs --outages (a file with an empty list if there are none)")
+    try:
+        if args.outages is not None:
+            args.outages = read_outages(args.outages)
+        tasks, notes = task_set(args.task_set, args.snapshot, args.outages)
+    except ValueError as exc:
+        parser.error(str(exc))
     if notes:
         print(json.dumps(notes, indent=2), file=sys.stderr)
     sensors = list(tasks) if args.sensors is None else args.sensors
@@ -216,6 +242,8 @@ def main() -> None:
         except ValueError as exc:
             parser.error(str(exc))
 
+    if later:
+        warn_silences(args.snapshot, tasks, args.period)
     if args.dry_run:
         print(dry_run(args.snapshot, tasks, args.period, requested or ()).to_string(index=False))
         return
@@ -268,7 +296,7 @@ def main() -> None:
                   period=args.period, context_days=contexts, seed=args.seed, model_params=params,
                   model_info=model_info, trainer=trainer, origin_stride=args.origin_stride,
                   covariates=args.covariates, pooled=args.pooled, task_set=args.task_set,
-                  target_days=args.target_days)
+                  target_days=args.target_days, outages=args.outages)
     with pd.option_context("display.width", 200, "display.max_rows", 500):
         print(summarize(run_dir).round(4).to_string())
     print(f"RUN WRITTEN to {run_dir}", file=sys.stderr)

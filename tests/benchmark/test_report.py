@@ -115,8 +115,11 @@ def test_runs_from_different_task_sets_are_refused(tmp_path):
     (old / "run.json").write_text(json.dumps(record))
     october = run(naive_forecaster, "naive", snapshot_dir, tmp_path / "runs", tasks=tasks, context_days=(1,),
                   run_id="naive", task_set="october")
-    january = run(naive_forecaster, "naive_jan", snapshot_dir, tmp_path / "runs", tasks=tasks, context_days=(1,),
-                  run_id="naive_jan", task_set="january")
+    # Keep every other identity field equal to isolate the task-set check in the loader.
+    january = tmp_path / "january"
+    january.mkdir()
+    (january / "run.json").write_text(json.dumps(dict(record, run_id="naive_jan", task_set="january")))
+    (january / "metrics.csv").write_bytes((old / "metrics.csv").read_bytes())
 
     records, _ = load_runs([old, october])
     assert {r["task_set"] for r in records.values()} == {"october"}
@@ -1094,3 +1097,53 @@ def test_zero_comparator_keeps_absolute_mase_difference():
     row = family_tests(metrics, records, [test]).iloc[0]
     assert np.isnan(row.MASE_relative_difference)
     assert row.MASE_difference == pytest.approx(metrics.loc[metrics.model == "a", "MASE"].mean())
+
+
+# Primary test on 60 origins: its own Holm correction, the verdict from it alone, and its interval of the MASE effect.
+def test_family_tests_report_the_primary_ewc_verdict():
+    from benchmark.inference import ewc, verdict
+    from benchmark.report import family_tests
+    origins = pd.date_range("2026-08-06", periods=60, freq="6h")
+    wave = np.sin(np.arange(60) / 3) / 5
+    mae = {"ref": np.full(60, 2.), "good": 1.7 + wave, "bad": 2.3 + wave, "level": 2.02 + wave}
+    metrics = pd.concat([pd.DataFrame(dict(model=m, sensor="W", context="28d", horizon_steps=96, origin=origins, MAE=v,
+                                           QL=v, MASE=v / 4)) for m, v in mae.items()], ignore_index=True)
+    table = family_tests(metrics, {m: {"model_params": {}} for m in mae},
+                         [FamilyTest("F1", m, "28d", "ref", "28d") for m in ("good", "bad", "level")])
+    raw = [ewc(pd.Series(mae[m], origins), pd.Series(mae["ref"], origins)) for m in table.model]
+    assert table.pvalue_ewc.tolist() == [r["pvalue"] for r in raw]
+    adjusted, significant = holm(table.pvalue_ewc)
+    assert table.pvalue_holm_ewc.tolist() == adjusted.tolist() and adjusted[0] > raw[0]["pvalue"]
+    assert table.verdict.tolist() == [verdict(s, r["mean"], True) for s, r in zip(significant, raw)] == [
+        "robust favorable", "robust contrary", "inconclusive"]
+    assert table[["MASE_difference_low_ewc", "MASE_difference_high_ewc"]].to_numpy().ravel().tolist() == pytest.approx(
+        [r[k] / 4 for r in raw for k in ("low", "high")])
+
+
+# The three correction columns are independent. EWC alone decides the verdict, also where the lag settings disagree.
+def test_the_verdict_ignores_the_two_lag_settings():
+    from benchmark.report import correct_families, fx_plan
+    _, plan = fx_plan()
+    raw = plan.iloc[:3].assign(pvalue=[1e-5, .9, 1e-5], pvalue_28=[1e-5, .9, 1e-5], pvalue_ewc=[.9, 1e-5, np.nan],
+                               mean_loss_difference=[-1., 1., -1.], n_origins=48, note="")
+    result = correct_families(raw, plan)
+    assert result.verdict[:3].tolist() == ["inconclusive", "robust contrary", "incomplete"]
+    assert result.bandwidth[:3].tolist() == ["robust", "not significant", "robust"]
+    assert result.verdict[3:].eq("incomplete").all() and result.loc[1, "pvalue_holm_ewc"] == pytest.approx(39e-5)
+
+
+# The planned January positions follow the sensors that have a task, never the runs that happen to exist.
+@pytest.mark.parametrize("halls, sizes", [
+    (("EISHALLE", "SCHWIMMHALLE"), {"F1": 30, "F2": 25, "F3": 15, "F4": 2, "F4c": 4, "F5": 4, "F6": 6, "F6-DT": 6,
+                                    "F6-S": 6, "F7": 5}),
+    (("SCHWIMMHALLE",), {"F1": 24, "F2": 20, "F3": 12, "F4": 1, "F4c": 2, "F5": 2, "F6": 6, "F6-DT": 6, "F6-S": 6,
+                         "F7": 4})])
+def test_the_january_plan_has_the_protocol_family_sizes(halls, sizes):
+    from benchmark.report import january_plan
+    from benchmark.tasks import TASKS
+    roster = {name: task for name, task in TASKS.items() if task.kind == "regular" or name in halls}
+    _, plan = january_plan(roster, "sensbee-2027-01-04")
+    assert plan.groupby("family").size().to_dict() == sizes and not plan.duplicated().any()
+    trained = plan[(plan.family == "F3") & plan.against.str.endswith("_tuned")].set_index("sensor").against
+    assert trained.to_dict() == {name: "ag_patchtst_tuned" if task.kind == "regular" else "ag_direct_tabular_tuned"
+                                 for name, task in roster.items()}

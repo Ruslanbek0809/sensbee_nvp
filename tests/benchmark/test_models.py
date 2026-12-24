@@ -111,3 +111,21 @@ def test_onboarding_contexts_require_explicit_selection(monkeypatch):
                 monkeypatch.setattr(sys, "argv", [*argv, "--contexts", *map(str, requested)])
                 cli.main()
                 assert run.call_args.kwargs["context_days"] == requested
+
+
+# The seasonal report refuses a run whose settings differ from season_inputs.parameters(). Both sides must describe
+# the same worker setting, and the forecasts must not depend on it.
+@pytest.mark.parametrize("name", ["ag_savg672", "sf_mstl_arima"])
+def test_the_worker_count_is_shared_and_changes_no_forecast(name, make_contexts, monkeypatch):
+    from benchmark import season_inputs
+    from benchmark.models import autogluon_models, statsforecast_models
+    contexts, results = make_contexts(3, 14 if name == "sf_mstl_arima" else 28), []
+    forecaster, params = BASELINES[name].build()
+    assert season_inputs.parameters(name) == params
+    results.append(forecaster(contexts, HORIZON, QUANTILE_LEVELS, 0)[0])
+    for module in (autogluon_models, statsforecast_models):
+        monkeypatch.setattr(module, "worker_count", lambda: 1)
+    forecaster, single = BASELINES[name].build()
+    assert single != params
+    results.append(forecaster(contexts, HORIZON, QUANTILE_LEVELS, 0)[0])
+    np.testing.assert_array_equal(*results)

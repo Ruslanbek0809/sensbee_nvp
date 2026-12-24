@@ -9,13 +9,20 @@
 #   About 0 means a flat forecast, about 1 means the cycle's full swing.
 # - shape_correlation = the correlation of the two medians. About 1 means the same daily shape.
 # reference_last_day_difference() checks the "last observed day" property on the snapshot.
+#
+# stream_silences() lists when an event sensor was silent although the hall is usually open: candidates for the outage
+# file (tasks.load_outages). The fill rule turns such a silence into zeros, so an unlisted outage looks like a closure.
 
 import numpy as np
 import pandas as pd
 
-from benchmark.tasks import BUCKETS_PER_DAY
+from benchmark.covariates import open_share, series_open_profile
+from benchmark.tasks import (
+    BUCKETS_PER_DAY, HALL_CONTEXT_DAYS, STEP, SensorTask, bucket_15min, target_series,
+)
 
 KEYS = ["model", "sensor", "context", "origin"]
+MIN_SILENT_OPEN = 24  # usually open 15-min slots (6 h): longer than the halls' ordinary early closings
 
 
 # Medians of complete forecast windows as a matrix: one row per (model, sensor, context, origin), one column per step.
@@ -77,3 +84,32 @@ def reference_last_day_difference(reference: pd.DataFrame, series: dict[str, pd.
         last_days = np.stack([values[end - BUCKETS_PER_DAY:end] for end in ends])
         out[sensor] = float(np.abs(medians[rows] - last_days).max())
     return out
+
+
+# Silences of an event sensor in [start, end) that cover at least MIN_SILENT_OPEN usually open slots. A slot is usually open when at least half of the days in the HALL_CONTEXT_DAYS
+# before the silence had visitors in that Berlin weekday and slot.
+# Returns start, end, hours, open_slots and whether the exclusions cover the whole silence.
+# It finds candidates only: a holiday closure looks the same, so each one needs independent evidence. An outage of less
+# than 6 usually open hours is not found.
+def stream_silences(raw: pd.DataFrame, task: SensorTask, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    seen = bucket_15min(raw, task.column, task.aggregation).dropna().index
+    seen = seen[(seen >= start) & (seen < end)]
+    series = target_series(raw, task)
+    edges = [start - STEP, *seen, end]
+    rows = []
+    for before, after in zip(edges, edges[1:]):
+        silent = pd.date_range(before + STEP, after, freq=STEP, inclusive="left")
+        if len(silent) < MIN_SILENT_OPEN:
+            continue
+        history = series.loc[before + STEP - pd.Timedelta(days=HALL_CONTEXT_DAYS): before]
+        usual = int((open_share(silent, series_open_profile(history)) >= 0.5).sum()) if len(history) else 0
+        if usual >= MIN_SILENT_OPEN:
+            covered = silent[0]
+            for start_time, end_time in sorted((pd.Timestamp(a), pd.Timestamp(b)) for a, b, _ in task.exclusions):
+                if start_time > covered:
+                    break
+                covered = max(covered, end_time)
+            listed = covered >= after
+            rows.append({"start": silent[0], "end": after, "hours": len(silent) * (STEP / pd.Timedelta("1h")),
+                         "open_slots": usual, "listed": listed})
+    return pd.DataFrame(rows, columns=["start", "end", "hours", "open_slots", "listed"])

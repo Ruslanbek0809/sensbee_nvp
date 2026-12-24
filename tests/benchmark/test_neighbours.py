@@ -490,3 +490,19 @@ def test_n_summary_reports_coverage() -> None:
     assert "50.0%" in padded and "672" in padded and "unavailable" in padded and "nan" not in padded.lower()
     assert "unavailable for padded sun (672 steps)" in padded and "50.0% for padded stations (768 steps)" in padded
     assert "padded plain minus same-length ordinary plain" in padded
+
+
+# The primary margin decision uses the EWC interval. The former block interval keeps its own column.
+def test_n_primary_equivalence_uses_the_ewc_interval() -> None:
+    drift = np.linspace(-.05, .03, 60)
+    a, b = cell("stations", 1 + drift), cell("sun", np.ones(60))
+    formal, _ = n.compare(a, b, formal=True)
+    expected = n.inference.ewc(pd.Series(1 + drift, a.origins), pd.Series(np.ones(60), b.origins))
+    assert (formal["low_ewc"], formal["high_ewc"]) == pytest.approx((expected["low"], expected["high"]))
+    assert formal["low_ewc"] < -.02 < formal["MASE_difference"] and formal["equivalent_ewc"] is False
+    tight, _ = n.compare(cell("stations", 1 + drift / 10), b, formal=True)
+    assert tight["equivalent_ewc"] is True
+    described, _ = n.compare(a, b)
+    assert described["equivalent_ewc"] is None and described["low_ewc"] == formal["low_ewc"]
+    short, _ = n.compare(cell("stations", 1 + drift[:20]), cell("sun", np.ones(20)), formal=True)
+    assert short["equivalent_ewc"] is None and short["interval_note_ewc"] == "shorter than 14 days"

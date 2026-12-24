@@ -10,6 +10,7 @@
 #   SensBee weather windows) and each set's weather stations
 
 import dataclasses
+import json
 import math
 from datetime import datetime, timedelta
 from unittest.mock import patch
@@ -434,3 +435,69 @@ def test_season_boundaries(tmp_path, monkeypatch, capsys):
     path.write_text('{"snapshot_id":"sensbee-2027-01-04"}')
     with pytest.raises(ValueError, match="MANIFEST"):
         task_set("seasons", tmp_path)
+
+
+# One outage entry in the layout of the outage file.
+def _outage_file(path, snapshot_id="sensbee-2027-01-10", **change):
+    entry = {"sensors": ["EISHALLE", "SCHWIMMHALLE"], "start": STREAM_OUTAGE[0], "end": STREAM_OUTAGE[1],
+             "reason": "stream silent", "evidence": "the weather stations kept reporting", **change}
+    entry = {key: value for key, value in entry.items() if value is not None}
+    path.write_text(json.dumps({"snapshot_id": snapshot_id, "outages": [entry]}))
+    return path
+
+
+# The April 2026 outage given through the file must act exactly like the one written in the code.
+def test_an_outage_from_the_file_excludes_the_same_origins(tmp_path, hall_raw, hall_days):
+    from benchmark.tasks import load_outages, with_outages
+    task = TASKS["SCHWIMMHALLE"]
+    series = target_series(hall_raw(hall_days("swim")), task)
+    bare = {"SCHWIMMHALLE": dataclasses.replace(task, exclusions=())}
+    known = load_outages(_outage_file(tmp_path / "o.json"), "sensbee-2027-01-10", tuple(TASKS))
+    restored = with_outages(bare, known)["SCHWIMMHALLE"]
+    expected = origin_table(series, task, "test")
+    pd.testing.assert_frame_equal(origin_table(series, restored, "test"), expected)
+    assert (expected["reason"] == "excluded").sum() == 13  # as in the October runs
+    assert not origin_table(series, bare["SCHWIMMHALLE"], "test").equals(expected)
+    assert set(known) == {"EISHALLE", "SCHWIMMHALLE"}  # with_outages ignores the hall without a task
+
+
+@pytest.mark.parametrize("change", [
+    {"snapshot_id": "sensbee-2027-01-04"}, {"end": STREAM_OUTAGE[0]}, {"start": "2026-04-13T08:30Z"},
+    {"sensors": ["EISHALL"]}, {"sensors": []}, {"evidence": " "}, {"reason": None}])
+def test_an_unusable_outage_file_is_refused(tmp_path, change):
+    from benchmark.tasks import load_outages
+    with pytest.raises(ValueError, match="OUTAGE"):
+        load_outages(_outage_file(tmp_path / "o.json", **change), "sensbee-2027-01-10", tuple(TASKS))
+
+
+def test_the_later_external_set_moves_the_windows_and_takes_outages(tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps({"snapshot_id": "external-2027-01-04",
+                                                        "until": "2027-01-04T00:00:00"}))
+    outages = _outage_file(tmp_path / "o.json", "external-2027-01-04", sensors=["DWD_NEUHAUS"])
+    tasks, _ = task_set("external_january", tmp_path, outages)
+    assert list(tasks) == list(EXTERNAL_TASKS)
+    assert {(t.test_start, t.test_end) for t in tasks.values()} == {("2026-10-01", "2027-01-04")}
+    assert [len(t.exclusions) for t in tasks.values()] == [0, 0, 1]
+    for name in ("october", "external"):
+        with pytest.raises(ValueError, match="NO OUTAGE FILE"):
+            task_set(name, tmp_path, outages)
+
+
+# A null field differs from a missing key. Neither can document an exclusion.
+@pytest.mark.parametrize("bad", ["object", "null_reason", "null_evidence", "sensor_map", "number"])
+def test_outage_json_types(tmp_path, bad):
+    from benchmark.tasks import load_outages
+    path = _outage_file(tmp_path / "outages.json")
+    data = json.loads(path.read_text())
+    entry = data["outages"][0]
+    if bad == "object":
+        data["outages"] = {}
+    elif bad == "sensor_map":
+        entry["sensors"] = {"EISHALLE": False}
+    elif bad == "number":
+        entry["start"] = 20260413
+    else:
+        entry[bad.removeprefix("null_")] = None
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="OUTAGE"):
+        load_outages(path, data["snapshot_id"], tuple(TASKS))

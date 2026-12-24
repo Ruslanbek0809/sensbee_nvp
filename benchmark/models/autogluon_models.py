@@ -8,7 +8,7 @@
 # - max_ts_length=None, because the harness cuts the context;
 # - use_fallback_model=False, so an error surfaces and the runner marks the origin failed, instead of AutoGluon
 #   silently swapping in SeasonalNaive;
-# - n_jobs = the physical cores.
+# - n_jobs = worker_count().
 
 import logging
 import tempfile
@@ -23,12 +23,14 @@ from benchmark.snapshot import BUCKET_FREQ
 logger = logging.getLogger(__name__)
 
 AG_COMMON = {"max_ts_length": None, "use_fallback_model": False}
+MAX_WORKERS = 2  # every worker is its own Python process with its own copy of the libraries
 
 
-# Number of physical CPU cores (AutoGluon's own default for n_jobs, made explicit and recorded).
-def physical_cores() -> int:
+# Worker processes of a local model, recorded as n_jobs. The forecasts don't depend on it (one fit per series), the
+# memory does: AutoGluon's default of one worker per core can exhaust an 18 GB Mac.
+def worker_count() -> int:
     import joblib
-    return joblib.cpu_count(only_physical_cores=True)
+    return min(MAX_WORKERS, joblib.cpu_count(only_physical_cores=True))
 
 
 # One TimeSeriesDataFrame with one item per context. The item ids ("<prefix>000000", ...) keep the batch order.
@@ -55,7 +57,7 @@ def _quantiles(predictions: pd.DataFrame, n: int, levels: tuple[float, ...], poi
 # point_only: every quantile is the model's own forecast ("mean"). This is for models whose quantiles are not their
 # forecast distribution (Theta: 200 simulated paths, decision D-B4).
 def autogluon_forecaster(model: str, params: dict, point_only: bool = False):
-    hyperparameters = {**AG_COMMON, **params, "n_jobs": physical_cores()}
+    hyperparameters = {**AG_COMMON, **params, "n_jobs": worker_count()}
 
     def forecast(contexts: list[pd.Series], horizon: int, levels: tuple[float, ...],
                  seed: int) -> tuple[np.ndarray, list[str]]:

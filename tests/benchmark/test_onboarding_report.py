@@ -136,7 +136,7 @@ def test_cli_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with patch.object(cli, "load_inputs", autospec=True, return_value=(records, metrics, forecasts, {})) as load, \
             patch.object(cli, "task_set", autospec=True, return_value=(tasks, {})):
         cli.main()
-        load.assert_called_once_with([Path("one"), Path("two")], Path("dwd"), "external")
+        load.assert_called_once_with([Path("one"), Path("two")], Path("dwd"), "external", None)
     report, = tmp_path.iterdir()
     assert json.loads((report / "report.json").read_text())["task_set"] == "external"
     assert pd.read_csv(report / "lead_curve.csv").unit.unique().tolist() == ["°C"]

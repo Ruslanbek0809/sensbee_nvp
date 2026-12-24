@@ -12,6 +12,7 @@ import pandas as pd
 
 from benchmark import onboarding_inputs as replay, report, tasks as t
 from benchmark.metrics import METRICS, seasonal_scale
+from benchmark.models.autogluon_models import MAX_WORKERS
 from benchmark.snapshot import MANIFEST_NAME, git_state, load_snapshot, sha256_file
 
 logger = logging.getLogger(__name__)
@@ -76,10 +77,10 @@ def parameters(model: str) -> dict:
     name = model.split("+")[0]
     if name == "sf_mstl_arima":
         return dict(library="statsforecast", model="MSTL", season_length=[96],
-                    trend_forecaster="AutoARIMA(season_length=1)", n_jobs=11, point_only=False)
+                    trend_forecaster="AutoARIMA(season_length=1)", n_jobs=MAX_WORKERS, point_only=False)
     if name in replay.COMPARATORS:
         method, period = replay.COMPARATORS[name]
-        hp = dict(max_ts_length=None, use_fallback_model=False, n_jobs=11)
+        hp = dict(max_ts_length=None, use_fallback_model=False, n_jobs=MAX_WORKERS)
         if period:
             hp["seasonal_period"] = period
         return dict(library="autogluon.timeseries", model=method, hyperparameters=hp, point_only=name == "ag_savg672")

@@ -1,4 +1,4 @@
-# Authenticate October sources and retain each eligible origin, including failed predictions.
+# Authenticate neighbour sources and retain each eligible origin, including failed predictions.
 # A cell is keyed by station, full recipe and visible days. The physical context stays on disk.
 import hashlib
 import json
@@ -19,6 +19,8 @@ SNAPSHOTS = {
     "october": ("sensbee-2026-10-01", "9e091e7b88ba2ed3891437b7edbdf7f7e0b29c4e5529f98bbdd93376a26a9366"),
     "external": ("external-2026-10-01", "74e5202a828dbf940148c2c9c42384742fcb8be5a37abc87af49c98959aeaeec"),
 }
+# The January snapshots don't exist when this code is frozen. Their identities, and the hashes of every run, come from the
+# release inventory given with the report.
 FILES = ("run.json", "metrics.csv", "origins.csv", "forecasts.csv.gz")
 # SHA-256 of compact, sorted JSON filename-to-digest mappings for the original four files.
 HISTORICAL = {
@@ -67,15 +69,16 @@ def paired(cells: list[Cell]) -> pd.DatetimeIndex:
     return common.sort_values()
 
 
-# Check run bytes against the historical pins or a separately retained padded release inventory.
-def _authenticate(folder: Path, padded: dict | None) -> tuple[dict, dict]:
+# Check run bytes against the historical pins or a separately retained release inventory. Without historical pins
+# (later: a January set) every run must be in the inventory.
+def _authenticate(folder: Path, padded: dict | None, later: bool = False) -> tuple[dict, dict]:
     hashes = {name: sha256_file(folder / name) for name in FILES}
     data = (folder / "run.json").read_bytes()
     record = json.loads(data)
     run_id = record["run_id"]
     if run_id != folder.name or hashlib.sha256(data).hexdigest() != hashes["run.json"]:
         raise ValueError("RUN ID OR RECORD MISMATCH")
-    if record["model"].startswith("chronos2_new"):
+    if later or record["model"].startswith("chronos2_new"):
         if (not padded or padded["runs"].get(run_id) != hashes or padded["commit"] != record["code"]["commit"]):
             raise ValueError("PADDED RELEASE LOCK MISMATCH")
     else:
@@ -126,18 +129,27 @@ def _addresses(folder: Path, metrics: pd.DataFrame) -> pd.DataFrame:
 
 
 # Verify all sensors in historical runs before restricting analysis to the three weather stations.
-def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str, padded: dict | None = None) -> tuple[dict, dict]:
-    if task_set not in SNAPSHOTS or sha256_file(snapshot / "manifest.json") != SNAPSHOTS[task_set][1]:
+def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str, padded: dict | None = None,
+                outages: Path | tasks.OutageFile | None = None) -> tuple[dict, dict]:
+    later = task_set in tasks.LATER_SETS
+    pins = (padded or {}).get("snapshots", {}) if later else SNAPSHOTS
+    if task_set not in pins or sha256_file(snapshot / "manifest.json") != pins[task_set][1]:
         raise ValueError("UNAPPROVED SNAPSHOT")
-    snapshot_id, digest = SNAPSHOTS[task_set]
+    snapshot_id, digest = pins[task_set]
     identity = {"id": snapshot_id, "manifest_sha256": digest}
-    roster, _ = tasks.task_set(task_set, snapshot)
+    if later and shared.snapshot_identity(snapshot, task_set) != identity:
+        raise ValueError("UNAPPROVED SNAPSHOT")
+    if later:
+        outages = tasks.read_outages(outages)
     raw = load_snapshot(snapshot)
+    roster, _ = tasks.task_set(task_set, snapshot, outages, frames=raw)
     series = {s: tasks.target_series(raw[s], task) for s, task in roster.items()}
     cells, sources = {}, {}
     for folder in sorted(run_dirs, key=lambda p: p.name):
-        record, hashes = _authenticate(folder, padded)
+        record, hashes = _authenticate(folder, padded, later)
         visible = _validate(record, identity, task_set, roster)
+        if later:
+            outages.verify(record)
         run_id, model = record["run_id"], record["model"]
         shared._verify_covariates(record, roster, raw, series, task_set)
         metrics, forecasts = shared._read(folder, record, roster, series)

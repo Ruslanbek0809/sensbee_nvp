@@ -11,7 +11,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from benchmark import report, season_inputs as src, tasks as t
+from benchmark import inference as ew, report, season_inputs as src, tasks as t
+from benchmark.inference import constant_difference
 from benchmark.metrics import METRICS
 from benchmark.onboarding import DAILY, LAST, PLAIN, crossover
 from benchmark.snapshot import git_state, sha256_file
@@ -167,14 +168,6 @@ def summaries(plan: dict, cells: dict, calendars: dict, groups: dict, seasonal: 
     return frame, pd.DataFrame(types), pd.DataFrame(curves)
 
 
-# A fixed offset can differ by a few last bits after subtraction. Check whether every
-# pair's roundoff interval contains a common difference, using the original loss scales.
-def constant_difference(a: np.ndarray, b: np.ndarray) -> bool:
-    diff = a-b
-    error = np.finfo(float).eps * (np.abs(a) + np.abs(b))
-    return bool(np.max(diff - error) <= np.min(diff + error))
-
-
 # Keep the observed effect and both diagnostic limits even if a decision is unavailable.
 def interval(values: pd.Series, reference: pd.Series | None = None) -> dict:
     delta = values if reference is None else values-reference
@@ -202,6 +195,11 @@ def interval(values: pd.Series, reference: pd.Series | None = None) -> dict:
         result.update({"low"+suffix: lo, "high"+suffix: hi, "interval_note"+suffix: note,
                        "direction"+suffix: "" if note else "lower" if hi < 0 else "higher" if lo > 0 else "includes zero",
                        "excludes_zero"+suffix: None if note else bool(hi < 0 or lo > 0)})
+    effect = ew.ewc(values, values*0. if reference is None else reference)
+    lo, hi, note = effect["low"], effect["high"], effect["note"]
+    result.update(low_ewc=lo, high_ewc=hi, interval_note_ewc=note,
+                  direction_ewc="" if note else "lower" if hi < 0 else "higher" if lo > 0 else "includes zero",
+                  excludes_zero_ewc=None if note else bool(hi < 0 or lo > 0))
     return result
 
 
@@ -281,7 +279,8 @@ def dm(a: np.ndarray, b: np.ndarray, lag: int) -> dict:
     return dict(out, statistic=result.statistic, pvalue=result.pvalue, reason="")
 
 
-# Preserve the other bandwidth when one is unavailable.
+# Preserve the other bandwidth when one is unavailable. The verdict is the primary EWC decision,
+# verdict_bandwidth the former decision over the two lag settings.
 def correct(keys: list, observations: list) -> pd.DataFrame:
     if len(set(keys)) != len(keys):
         raise ValueError("DUPLICATE PLANNED FS POSITION")
@@ -293,11 +292,11 @@ def correct(keys: list, observations: list) -> pd.DataFrame:
     rows = []
     for s, m, b, d in keys:
         row = dict(sensor=s, model=m, against=b, days=d, reason="absent", reason_28="absent",
-                   pvalue=np.nan, pvalue_28=np.nan, mean_MAE_difference=np.nan)
+                   reason_ewc="absent", pvalue=np.nan, pvalue_28=np.nan, pvalue_ewc=np.nan, mean_MAE_difference=np.nan)
         row.update(lookup.get((s, m, b, d), {}))
         rows.append(row)
     data = pd.DataFrame(rows)
-    for suffix in ("", "_28"):
+    for suffix in ("", "_28", "_ewc"):
         p = data["pvalue"+suffix]
         if not p.dropna().between(0, 1).all():
             raise ValueError("INVALID P VALUE")
@@ -312,7 +311,9 @@ def correct(keys: list, observations: list) -> pd.DataFrame:
             verdicts.append("robust favorable" if r.mean_MAE_difference < 0 else "robust contrary")
         else:
             verdicts.append("bandwidth-sensitive" if r.significant or r.significant_28 else "inconclusive")
-    return data.assign(verdict=verdicts)
+    primary = [ew.verdict(s is not pd.NA and bool(s), d, s is not pd.NA)
+               for s, d in zip(data.significant_ewc, data.mean_MAE_difference)]
+    return data.assign(verdict=primary, verdict_bandwidth=verdicts)
 
 
 # Use chronological whole-window losses. Negative differences favor the first arm.
@@ -346,11 +347,19 @@ def inference(keys: list, plan: dict, cells: dict) -> pd.DataFrame:
             row["gain"] = -row["delta_MASE"]
         if not row["interval_note"]:
             lo, hi = row["low"], row["high"]
-            row["equivalence"] = ("supported" if -.02 <= lo <= hi <= .02 else
-                                  "contrary" if lo > .02 or hi < -.02 else "inconclusive")
+            row["equivalence_block7"] = ("supported" if -.02 <= lo <= hi <= .02 else
+                                         "contrary" if lo > .02 or hi < -.02 else "inconclusive")
+        if not row.get("interval_note_ewc", "missing"):
+            lo, hi = row["low_ewc"], row["high_ewc"]
+            row["equivalence"] = ("supported" if ew.equivalent(lo, hi) else
+                                  "contrary" if lo > ew.EQUIVALENCE_MARGIN or hi < -ew.EQUIVALENCE_MARGIN else
+                                  "inconclusive")
         for suffix, lag in (("", max(3, math.ceil(n**(1/3)))), ("_28", 28)):
             result = dm(a.MAE.to_numpy(float), b.MAE.to_numpy(float), lag)
             row.update({name+suffix: value for name, value in result.items()})
+        cosine = ew.ewc(a.MAE.astype(float), b.MAE.astype(float))
+        row.update(statistic_ewc=cosine["statistic"], pvalue_ewc=cosine["pvalue"], terms_ewc=cosine["terms"],
+                   reason_ewc=cosine["note"])
         observed.append((key, row))
     return correct(keys, observed)
 
@@ -440,7 +449,7 @@ def build(snapshot: Path, peer: Path, runs: list[Path], out: Path) -> Path:
 
 {len(runs)} jobs supplied. {missing} planned sensor and length cells absent. {failed} failed forecasts.
 {len(tests)} FS positions. {int(tests.verdict.eq('incomplete').sum())} incomplete directional comparisons.
-FS uses one Holm family per bandwidth. Negative differences favor the first model. Gain reverses the sign.
+FS uses one Holm family. The verdict comes from the equal-weighted cosine test, the two DM bandwidths are sensitivity. Negative differences favor the first model. Gain reverses the sign.
 Intervals are descriptive. No simultaneous coverage, crossover confidence, indirect ranking or January selection.
 Monthly pairs can differ. Use common support for rankings. Dates are Berlin issue dates within UTC windows.
 Absent months outside the windows are out of scope. The 30-origin rule applies before losses.
@@ -460,7 +469,7 @@ Based on data from Deutscher Wetterdienst, averaged over individual values. CC B
                       snapshots=[str(p.resolve()) for p in (snapshot, peer)],
                       command=["scripts/season_report.py", "--snapshot", str(snapshot), "--peer-snapshot", str(peer),
                                "--runs", *sorted(map(str, runs)), "--out", "<fresh-root>"],
-                      settings=dict(seed=0, alpha=.05, bootstrap=2000, blocks=[7, 1], margin=.02,
+                      settings=dict(primary_test="ewc", ewc_scale=ew.EWC_SCALE, seed=0, alpha=.05, bootstrap=2000, blocks=[7, 1], margin=.02,
                                     min_pairs=30, min_days=14, threshold=.3, calendar=BERLIN),
                       files={p.name: sha256_file(p) for p in directory.iterdir()})
     (directory/"provenance.json").write_text(src.canonical(provenance)+"\n")

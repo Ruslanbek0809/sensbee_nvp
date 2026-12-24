@@ -13,7 +13,7 @@ import logging
 import numpy as np
 import pandas as pd
 
-from benchmark.models.autogluon_models import physical_cores
+from benchmark.models.autogluon_models import worker_count
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ def _mstl_one(y: np.ndarray, season_length: list[int], trend: str, horizon: int,
 def mstl_forecaster(season_length: list[int], trend: str = "ets"):
     if trend not in ("ets", "arima"):
         raise ValueError(f"UNKNOWN TREND MODEL {trend}")
-    n_jobs = physical_cores()
+    n_jobs = worker_count()
 
     def forecast(contexts: list[pd.Series], horizon: int, levels: tuple[float, ...],
                  seed: int) -> tuple[np.ndarray, list[str]]:

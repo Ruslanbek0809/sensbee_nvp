@@ -329,19 +329,28 @@ def _check_settings(merged: dict, spec: dict, run_id: str) -> bool:
     return exception
 
 
-# Merge by explicit provenance. The source ledger retains the original windows, environments and exclusions.
-def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str) -> tuple[dict, pd.DataFrame, pd.DataFrame, dict]:
-    if not run_dirs:
-        raise ValueError("NO RUNS")
+# The identity of a snapshot, only if it is the one its task set stands for.
+def snapshot_identity(snapshot: Path, task_set: str) -> dict:
     manifest = json.loads((snapshot / MANIFEST_NAME).read_text())
     identity = {"id": manifest["snapshot_id"], "manifest_sha256": sha256_file(snapshot / MANIFEST_NAME)}
-    prefix = "external" if task_set == "external" else "sensbee"
+    prefix = "external" if task_set.startswith("external") else "sensbee"
     cutoff = pd.Timestamp(manifest["until"])
-    expected = pd.Timestamp("2027-01-04" if task_set == "january" else tasks.CONFIRM_START)
+    expected = pd.Timestamp("2027-01-04" if task_set in tasks.LATER_SETS else tasks.CONFIRM_START)
     if identity["id"] != f"{prefix}-{cutoff.date()}" or cutoff != expected:
         raise ValueError("WRONG SNAPSHOT FOR TASK SET")
-    roster, _ = tasks.task_set(task_set, snapshot)
+    return identity
+
+
+# Merge by explicit provenance. The source ledger retains the original windows, environments and exclusions.
+def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str,
+                outages: Path | tasks.OutageFile | None = None) -> tuple[dict, pd.DataFrame, pd.DataFrame, dict]:
+    if not run_dirs:
+        raise ValueError("NO RUNS")
+    identity = snapshot_identity(snapshot, task_set)
+    if task_set in tasks.LATER_SETS:
+        outages = tasks.read_outages(outages)
     raw = load_snapshot(snapshot)
+    roster, _ = tasks.task_set(task_set, snapshot, outages, frames=raw)
     series = {s: tasks.target_series(raw[s], task) for s, task in roster.items()}
     records, sources, metrics, forecasts = {}, {}, [], []
     for directory in sorted(run_dirs):
@@ -354,6 +363,8 @@ def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str) -> tuple[di
             if run_id != directory.name:
                 raise ValueError("RUN ID MISMATCH")
             _metadata(record, identity, task_set, roster)
+            if outages is not None:
+                outages.verify(record)
             hashes = {"run.json": hashlib.sha256(raw_record).hexdigest()}
             hashes.update({f: sha256_file(directory / f) for f in ("metrics.csv", "origins.csv", "forecasts.csv.gz")})
             if hashes["forecasts.csv.gz"] != record["forecasts_sha256"]:
@@ -378,6 +389,8 @@ def load_inputs(run_dirs: list[Path], snapshot: Path, task_set: str) -> tuple[di
                                    validity_context_days=list(tasks.validity_context_days(record["context_days"])),
                                    counts={s: {k: v for k, v in c.items() if k != "covariates"}
                                            for s, c in record["counts"].items()})
+            if outages is not None:
+                sources[run_id]["outages"] = record["outages"]
             if exception:
                 sources[MOIRAI_LEGACY]["comparison_exception"] = {
                     "partner": MOIRAI_GRID, "missing": "model_params.no_deps_versions",

@@ -1,4 +1,4 @@
-# October weather controls. Pair formal contrasts separately from the common descriptive grid.
+# Weather controls of one period, October or January. Pair formal contrasts separately from the common descriptive grid.
 import hashlib
 import json
 import logging
@@ -8,14 +8,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from benchmark import onboarding, report, tasks
+from benchmark import inference, onboarding, report, tasks
 from benchmark.metrics import METRICS
 from benchmark.neighbour_inputs import SNAPSHOTS, Cell, load_inputs, paired
 from benchmark.runner import SHORT_TARGET_DAYS
 from benchmark.snapshot import git_state, sha256_file
 
 logger = logging.getLogger(__name__)
-POPULATIONS = {"october": "SensBee", "external": "DWD"}
+POPULATIONS = {"october": "SensBee", "external": "DWD", "january": "SensBee", "external_january": "DWD"}
+PEERS = {"october": "external", "external": "october", "january": "external_january", "external_january": "january"}
 BUNDLE_SHA256 = "9f09098223c11878ae70db404375191d61f336e0c6db2442da80f9ff1f94a11d"
 
 # Keep the same columns even if no station supplies a particular arm or a complete map.
@@ -25,24 +26,33 @@ SIDE_FIELDS = ("run", "candidates", "eligible", "evaluated", "lost", "failed", "
 LEDGER_FIELDS = ("run", "line", "status", "MAE", "MASE", "scale", "COV80")
 MAP_FIELDS = (*METRICS, "negative_q0.1", "negative_q0.5", "n_coverage_steps", "better", "simple_tie",
               "daily_MASE", "last_MASE", "daily_SQL", "interval_note", "direction", "ratio_daily",
-              "ratio_SQL_daily", "ratio_better", "delta_MASE", "ci_low", "ci_high", "excludes_zero",
+              "ratio_SQL_daily", "ratio_better", "delta_MASE", "ci_low", "ci_high", "excludes_zero", "ci_low_ewc",
+              "ci_high_ewc", "direction_ewc", "interval_note_ewc",
               "hits", "steps", "negative_low", "negative_median", "n_failed", "n_fallback", "n_undefined_scale")
 
 
+# The snapshot id of each network: pinned for October, from the release inventory for January.
+def _ids(lock: dict | None) -> dict:
+    return {**{net: pin[0] for net, pin in SNAPSHOTS.items()},
+            **{net: pin[0] for net, pin in (lock or {}).get("snapshots", {}).items()}}
+
+
 # Build before opening any run. Context in the family key always means visible days.
-def plan(task_set: str, mode: str) -> pd.DataFrame:
+def plan(task_set: str, mode: str, ids: dict | None = None) -> pd.DataFrame:
+    ids = ids or _ids(None)
     family, lengths = {"solar": ("F6-S", (1, 28)), "padded": ("F6-N", (1, 7))}[mode]
     rows = []
     for sensor in tasks.set_stations(task_set):
         for day in lengths:
             base = "chronos2" if mode == "solar" else f"chronos2_new{day}"
-            rows.append(dict(population=POPULATIONS[task_set], snapshot_id=SNAPSHOTS[task_set][0], period="test",
+            rows.append(dict(population=POPULATIONS[task_set], snapshot_id=ids[task_set], period="test",
                              family=family, sensor=sensor, model=base + "+stations", against=base + "+sun",
                              context=f"{day}d", against_context=f"{day}d", horizon_steps=96))
     return pd.DataFrame(rows)
 
 
-# A partially computable test cannot reject. Its two positions remain in their Holm vectors.
+# A partially computable DM test cannot reject. Its two positions remain in their Holm vectors.
+# The verdict column carries the primary EWC decision, robust_superiority the former two-bandwidth decision.
 def correct(manifest: pd.DataFrame, observed: pd.DataFrame) -> pd.DataFrame:
     observed = observed.copy()
     if not observed.empty:
@@ -107,7 +117,8 @@ def _dm(a: pd.Series, b: pd.Series, reason: str) -> dict:
         reason = "insufficient or constant losses"
     if reason:
         return dict(statistic=np.nan, pvalue=np.nan, lags=np.nan, mean_loss_difference=delta.mean(skipna=False),
-                    note=reason, statistic_28=np.nan, pvalue_28=np.nan, lags_28=np.nan)
+                    note=reason, statistic_28=np.nan, pvalue_28=np.nan, lags_28=np.nan, statistic_ewc=np.nan,
+                    pvalue_ewc=np.nan, terms_ewc=np.nan, note_ewc=reason)
     result = report._dm_row(a, b, {})
     if not np.isfinite([result["statistic"], result["statistic_28"]]).all():
         result.update(pvalue=np.nan, pvalue_28=np.nan, note=result["note"] or "nonfinite statistic")
@@ -133,7 +144,8 @@ def compare(a: Cell | None, b: Cell | None, formal: bool = False, horizon: int =
     diff = delta.mean(skipna=False)
     row.update(MASE_difference=diff, gain=-diff, COV80_difference=row["a_COV80"] - row["b_COV80"],
                small=abs(diff) <= .02 if np.isfinite(diff) else None, low_day=np.nan, high_day=np.nan,
-               low_block7=np.nan, high_block7=np.nan, equivalent=None, interval_note=reason or "incomplete paired MASE")
+               low_block7=np.nan, high_block7=np.nan, equivalent=None, interval_note=reason or "incomplete paired MASE",
+               low_ewc=np.nan, high_ewc=np.nan, equivalent_ewc=None, interval_note_ewc=reason or "missing losses")
     if len(delta) and np.isfinite(delta).all():
         _, row["low_day"], row["high_day"] = report.day_bootstrap(delta)
         try:
@@ -145,6 +157,11 @@ def compare(a: Cell | None, b: Cell | None, formal: bool = False, horizon: int =
             if "DREW ONLY DAYS WITHOUT ORIGINS" not in str(exc):
                 raise
             row["interval_note"] = str(exc)
+    if not reason:
+        effect = inference.ewc(x.MASE, y.MASE)
+        row.update(low_ewc=effect["low"], high_ewc=effect["high"], interval_note_ewc=effect["note"])
+        if formal:
+            row["equivalent_ewc"] = inference.equivalent(effect["low"], effect["high"])
     if formal:
         row.update(_dm(x.MAE, y.MAE, reason))
         ql = _dm(x.QL, y.QL, reason)
@@ -179,15 +196,16 @@ def gate_verdict(rows: list[dict]) -> str:
 
 
 # Only the two prescribed lengths enter each family. No DM tests for descriptive comparisons.
-def contrasts(task_set: str, mode: str, gate: str | None) -> list[dict]:
-    formal = plan(task_set, mode).to_dict("records")
+def contrasts(task_set: str, mode: str, gate: str | None, ids: dict | None = None) -> list[dict]:
+    ids = ids or _ids(None)
+    formal = plan(task_set, mode, ids).to_dict("records")
     if mode == "solar":
         return formal
     rows = []
     for sensor in tasks.set_stations(task_set):
         for day in SHORT_TARGET_DAYS:
             base = f"chronos2_new{day}"
-            key = dict(population=POPULATIONS[task_set], snapshot_id=SNAPSHOTS[task_set][0], period="test",
+            key = dict(population=POPULATIONS[task_set], snapshot_id=ids[task_set], period="test",
                        sensor=sensor, model=base + "+stations", context=f"{day}d", against_context=f"{day}d",
                        horizon_steps=96, family="")
             if day not in (1, 7):
@@ -207,16 +225,17 @@ def _comparison(cells: dict, key: dict, ledger: list[dict]) -> dict:
 
 
 # Use only the same-day ordinary plain source, never the M-wide intersection.
-def gate_table(inputs: dict, ledger: list[dict]) -> list[dict]:
+def gate_table(inputs: dict, ledger: list[dict], ids: dict | None = None) -> list[dict]:
+    ids = ids or _ids(None)
     rows = []
     for net, cells in inputs.items():
         for sensor in tasks.set_stations(net):
             for day in SHORT_TARGET_DAYS:
-                key = dict(population=POPULATIONS[net], snapshot_id=SNAPSHOTS[net][0], period="test",
+                key = dict(population=POPULATIONS[net], snapshot_id=ids[net], period="test",
                            sensor=sensor, model=f"chronos2_new{day}", against="chronos2", context=f"{day}d",
                            against_context=f"{day}d", horizon_steps=96, family="Gate P", days=day)
                 row = _comparison(cells, key, ledger)
-                del row["equivalent"]  # Operational margins do not establish statistical equivalence.
+                del row["equivalent"], row["equivalent_ewc"]  # Operational margins do not establish statistical equivalence.
                 failed = row["a_failed"] + row["b_failed"]
                 row["verdict"] = gate_cell(row["MASE_difference"], row["COV80_difference"], row["n_origins"], failed)
                 rows.append(row)
@@ -288,20 +307,23 @@ def _coverage_text(control: str, b: float, b_steps: float, model: str, a: float,
 
 
 # Preserve both judgments. No interpretation of the original bundle as an isolated neighbour effect.
-def _summary(tables: dict, gate: str | None) -> str:
-    lines = ["# October neighbour controls", "", "Exploratory replay on established weather stations.",
+def _summary(tables: dict, gate: str | None, later: bool = False) -> str:
+    lines = ["# January neighbour controls" if later else "# October neighbour controls", "",
+             "Replay on established weather stations, on the January period." if later else
+             "Exploratory replay on established weather stations.",
              "Both networks cover the same region and weeks. Older station exposure and original cache identity "
              "remain uncertain. Past neighbours can carry older values into the input window.",
              "DWD attribution — Based on data from Deutscher Wetterdienst, averaged over individual values (CC BY 4.0).",
-             "MAE uses paired two-sided DM tests with separate Holm corrections. Robust superiority requires "
-             "lower MAE and rejection at both bandwidths. Non-rejection cannot establish equality.",
+             "MAE uses the paired two-sided equal-weighted cosine (EWC) test with separate Holm corrections. Robust "
+             "superiority requires lower MAE and rejection. Non-rejection cannot establish equality. The former DM "
+             "tests at two bandwidths and the seven-day block interval stay in the tables as sensitivity checks.",
              "QL is a secondary DM test outside the MAE corrections. In F6-S and F6-N, negative MASE differences "
              "favour the stations arm over sun. Gain reverses that sign. For these family comparisons, practical "
-             "equivalence requires the whole seven-day block interval within ±0.02 MASE.", ""]
+             "equivalence requires the whole EWC interval within ±0.02 MASE.", ""]
     if gate is None:
         lines += ["The historical F6 and FX bundle includes sun and time. Only F6-S tests the incremental "
                   "neighbour contribution. Keep the original correction scopes and claim 5.", ""]
-        for r in tables["bundle.csv"].itertuples():
+        for r in tables["bundle.csv"].itertuples() if "bundle.csv" in tables else ():
             cov = _coverage_text("plain Chronos-2", r.B_COV80, r.B_steps, "stations", r.A_COV80, r.A_steps)
             lines.append(f"- {r.family} ({r.family_size}) · {r.sensor} · {r.context} · {r.n_origins} pairs · "
                          f"{r.strength}, {r.bandwidth} · {cov}")
@@ -313,9 +335,7 @@ def _summary(tables: dict, gate: str | None) -> str:
                   "The map uses every padded recipe and both references on one calendar per station.",
                   "These simulations are outside the operating rule. No padded crossover is estimated.", ""]
     for r in tables["families.csv"].itertuples():
-        verdict = "robust superiority" if r.robust_superiority else r.bandwidth
-        if verdict == "robust":
-            verdict = "robust adverse effect"
+        verdict = getattr(r, "verdict", "incomplete")
         prefix = "padded " if r.family == "F6-N" else ""
         cov = _coverage_text(prefix + "sun", r.b_COV80, r.b_steps, prefix + "stations", r.a_COV80, r.a_steps)
         effect = f"{r.MASE_difference:.6g}" if np.isfinite(r.MASE_difference) else "unavailable"
@@ -326,18 +346,24 @@ def _summary(tables: dict, gate: str | None) -> str:
 
 # Read both networks for a padded build. The peer never enters the selected population's Holm correction.
 def build(run_dirs: list[Path], out: Path, snapshot: Path, task_set: str, mode: str,
-          bundle: Path | None = None, peer_snapshot: Path | None = None, padded_lock: Path | None = None) -> Path:
-    manifests = {task_set: plan(task_set, mode)}
-    snapshots = {task_set: snapshot}
-    lock = None
+          bundle: Path | None = None, peer_snapshot: Path | None = None, padded_lock: Path | None = None,
+          outages: Path | None = None, peer_outages: Path | None = None) -> Path:
+    later = task_set in tasks.LATER_SETS
+    lock = json.loads(padded_lock.read_bytes()) if padded_lock is not None else None
+    ids = _ids(lock)
+    if later and (lock is None or outages is None or task_set not in ids):
+        raise ValueError("JANUARY NEIGHBOURS REQUIRE A RELEASE INVENTORY WITH THE SNAPSHOT AND AN OUTAGE FILE")
+    manifests = {task_set: plan(task_set, mode, ids)}
+    snapshots, outage_files = {task_set: snapshot}, {task_set: outages}
     if mode == "padded":
         if peer_snapshot is None or padded_lock is None or bundle is not None:
             raise ValueError("PADDED MODE REQUIRES BOTH SNAPSHOTS AND A RELEASE LOCK")
-        peer = "external" if task_set == "october" else "october"
-        snapshots[peer] = peer_snapshot
-        manifests[peer] = plan(peer, mode)
-        lock = json.loads(padded_lock.read_bytes())
-    elif bundle is None or peer_snapshot is not None or padded_lock is not None:
+        peer = PEERS[task_set]
+        if later and (peer_outages is None or peer not in ids):
+            raise ValueError("JANUARY PADDED MODE REQUIRES BOTH NETWORKS' SNAPSHOTS AND OUTAGE FILES")
+        snapshots[peer], outage_files[peer] = peer_snapshot, peer_outages
+        manifests[peer] = plan(peer, mode, ids)
+    elif peer_snapshot is not None or later == (bundle is not None) or (not later and padded_lock is not None):
         raise ValueError("SOLAR MODE REQUIRES THE HISTORICAL BUNDLE ONLY")
     manifest = pd.concat(list(manifests.values()), ignore_index=True)
     plan_hash = hashlib.sha256(manifest.to_csv(index=False).encode()).hexdigest()
@@ -352,25 +378,29 @@ def build(run_dirs: list[Path], out: Path, snapshot: Path, task_set: str, mode: 
         groups[net].append(path)
     inputs, sources = {}, {}
     for net, paths in groups.items():
-        inputs[net], original = load_inputs(paths, snapshots[net], net, lock)
+        if later:
+            outage_files[net] = tasks.read_outages(outage_files[net])
+        extra = (outage_files[net],) if later else ()
+        inputs[net], original = load_inputs(paths, snapshots[net], net, lock, *extra)
         if sources.keys() & original.keys():
             raise ValueError("DUPLICATE SOURCE ID")
         sources.update(original)
-    if lock is not None and set(lock["runs"]) != {k for k, v in sources.items() if v["model"].startswith("chronos2_new")}:
+    listed = {k for k, v in sources.items() if later or v["model"].startswith("chronos2_new")}
+    if lock is not None and set(lock["runs"]) != listed:
         raise ValueError("PADDED INVENTORY MISMATCH")
     tables = {"family_manifest.csv": manifest}
     ledger, comparisons, families, failures = [], [], [], []
     gate = None
     if mode == "padded":
-        rows = gate_table(inputs, ledger)
+        rows = gate_table(inputs, ledger, ids)
         gate = gate_verdict(rows)
         tables["gate_p.csv"] = pd.DataFrame(rows).assign(overall=gate)
         tables["map.csv"] = pd.concat([padded_map(net, cells) for net, cells in inputs.items()])
-    else:
+    elif not later:  # the January F6 and FX rows are in the main and the external report
         tables["bundle.csv"] = historical_bundle(bundle, task_set)
     for net, cells in inputs.items():
         rows = []
-        for key in contrasts(net, mode, gate):
+        for key in contrasts(net, mode, gate, ids):
             for h in tasks.REPORT_STEPS:
                 prefix = dict(key, horizon_steps=h, family=key["family"] if h == 96 else "")
                 rows.append(_comparison(cells, prefix, ledger))
@@ -382,7 +412,7 @@ def build(run_dirs: list[Path], out: Path, snapshot: Path, task_set: str, mode: 
                        *(f"{arm}_{field}" for arm in ("a", "b") for field in LEDGER_FIELDS)]
     tables.update({"families.csv": pd.concat(families), "comparisons.csv": pd.DataFrame(comparisons),
                    "failures.csv": pd.DataFrame(failures), "pairing.csv": pd.DataFrame(ledger, columns=address_columns)})
-    summary = _summary(tables, gate)
+    summary = _summary(tables, gate, later)
     directory = out / datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%S%fZ_neighbours")
     directory.mkdir(parents=True, exist_ok=False)
     for name, table in tables.items():
@@ -394,9 +424,11 @@ def build(run_dirs: list[Path], out: Path, snapshot: Path, task_set: str, mode: 
     meta = dict(mode=mode, task_sets=list(inputs), code=git_state(), sources=sources, outputs=outputs, gate_p=gate,
                 bundle_sha256=BUNDLE_SHA256 if bundle else None,
                 padded_lock_sha256=sha256_file(padded_lock) if padded_lock else None,
-                snapshots={net: SNAPSHOTS[net] for net in inputs},
+                snapshots={net: lock["snapshots"][net] if later else SNAPSHOTS[net] for net in inputs},
+                outages={net: file.sha256 for net, file in outage_files.items() if file is not None},
                 plan_sha256=plan_hash, block_days=report.BLOCK_DAYS, samples=report.BOOTSTRAP_SAMPLES,
                 seed=report.BOOTSTRAP_SEED, alpha=report.ALPHA, horizon=report.DM_HORIZON,
-                long_lags=report.DM_LONG_LAGS, primary_lags="max(3, ceil(n^(1/3)))", timezone=report.BERLIN)
+                primary_test="ewc", ewc_scale=inference.EWC_SCALE, ewc_level=inference.EWC_LEVEL,
+                long_lags=report.DM_LONG_LAGS, dm_lags="max(3, ceil(n^(1/3)))", timezone=report.BERLIN)
     (directory / "report.json").write_text(json.dumps(meta, sort_keys=True, indent=2, allow_nan=False) + "\n")
     return directory

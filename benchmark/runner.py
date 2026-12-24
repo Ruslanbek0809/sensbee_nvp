@@ -58,7 +58,7 @@ from benchmark.tasks import (
     CLOSURE_GAP_BUCKETS, CONTEXT_DAYS, GUARD, HORIZON, MIN_CONTEXT_COVERAGE, MIN_TRAIN_DAYS, ORIGIN_FREQ,
     QUANTILE_LEVELS, REPORT_STEPS, SCALE_DAYS, SEASON, TASKS, VALIDATION_DAYS, SensorTask, context_window,
     origin_table, period_bounds, scale_history, set_stations, target_series, target_window, training_items,
-    validity_context_days,
+    LATER_SETS, OutageFile, read_outages, task_set as resolve, validity_context_days,
 )
 
 logger = logging.getLogger(__name__)
@@ -272,6 +272,7 @@ def short_target_recipe(days: int, contexts: Optional[tuple[Optional[int], ...]]
 # covariates: a covariate set name (see the header). Every task must be of the set's kind.
 # pooled: one fit per sensor kind (see the header); needs a trainer, no covariates, and at least 2 sensors per kind.
 # task_set: the name of the task set the tasks come from (tasks.TASK_SETS), recorded so a report can't mix sets.
+# outages: the outage file the tasks were built with (tasks.task_set), recorded with its SHA-256.
 # Raises FileExistsError if that folder exists. Returns the run folder.
 # target_days limits the input before filling. Eligibility, scales and covariate grids keep the full history.
 def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_root: Path,
@@ -279,7 +280,7 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
         context_days: tuple[Optional[int], ...] = CONTEXT_DAYS, seed: int = 0, run_id: Optional[str] = None,
         model_params: Optional[dict] = None, model_info: Optional[dict] = None, trainer: Optional[Trainer] = None,
         origin_stride: int = 1, covariates: Optional[str] = None, pooled: bool = False,
-        task_set: str = "october", target_days: Optional[int] = None) -> Path:
+        task_set: str = "october", target_days: Optional[int] = None, outages: Path | OutageFile | None = None) -> Path:
     if (forecaster is None) == (trainer is None):
         raise ValueError("GIVE EITHER A FORECASTER OR A TRAINER")
     if origin_stride < 1:
@@ -287,7 +288,7 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
     tasks = TASKS if tasks is None else tasks
     params = model_params or {}
     if task_set == "seasons":
-        from benchmark.tasks import check_season_output, season_jobs, task_set as resolve
+        from benchmark.tasks import check_season_output, season_jobs
 
         roster, _ = resolve(task_set, snapshot_dir)
         if (season_jobs(roster).get(model) != (tuple(tasks), context_days)
@@ -326,6 +327,13 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
     snapshot_dir = Path(snapshot_dir)
     frames = load_snapshot(snapshot_dir)
     manifest = json.loads((snapshot_dir / MANIFEST_NAME).read_text())
+    if task_set in LATER_SETS:
+        outages = read_outages(outages)
+        roster, _ = resolve(task_set, snapshot_dir, outages, frames=frames)
+        if any(roster.get(sensor) != task for sensor, task in tasks.items()):
+            raise ValueError("TASKS DO NOT MATCH THE SNAPSHOT AND OUTAGE FILE")
+    elif outages is not None:
+        raise ValueError("ONLY JANUARY RUNS TAKE AN OUTAGE FILE")
     levels = QUANTILE_LEVELS
     forecast_frames, metric_rows, origin_frames, counts = [], [], [], {}
     for sensor, task in tasks.items():
@@ -428,6 +436,8 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
         "finished_utc": finished.strftime("%Y-%m-%dT%H:%M:%S"),
         "runtime_s": round((finished - started).total_seconds(), 3),
     }
+    if outages is not None:
+        record["outages"] = {"file": outages.name, "sha256": outages.sha256}
     if task_set == "seasons":
         record["origins_sha256"] = sha256_file(run_dir / "origins.csv")
         record["metrics_sha256"] = sha256_file(run_dir / "metrics.csv")
