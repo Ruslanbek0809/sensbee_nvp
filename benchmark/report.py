@@ -47,7 +47,7 @@ import hashlib
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -573,6 +573,123 @@ def holm(pvalues: pd.Series) -> tuple[pd.Series, pd.Series]:
     return adjusted, significant
 
 
+# Reconstruct the planned LLMTime calendar independently of prediction success. Restrict only F4 to it.
+def _f4_pairs(records: dict, tasks: dict[str, SensorTask], snapshot: Path, calendar: Path) -> tuple[pd.DataFrame, dict]:
+    from benchmark import onboarding_inputs as replay
+    from benchmark.metrics import seasonal_scale
+    from benchmark.models import CHRONOS2, MISTRAL_7B
+    from benchmark.snapshot import TIME_FORMAT, sha256_file
+    from benchmark.tasks import SEASON, STEP, origin_table, scale_history, target_window
+
+    llm = "llmtime_mistral7b"
+    stride = records[llm].get("origin_stride")
+    if type(stride) is not int or stride not in (1, 2):
+        raise ValueError("INVALID F4 STRIDE")
+    raw = load_snapshot(snapshot)
+    manifest = snapshot / MANIFEST_NAME
+    identity = {"id": json.loads(manifest.read_text())["snapshot_id"], "manifest_sha256": sha256_file(manifest)}
+    histories, valid, rows, spacing = {}, {}, [], {}
+    for sensor in JANUARY_LLM_SENSORS:
+        if sensor not in tasks:
+            continue
+        task = tasks[sensor]
+        history = histories[sensor] = target_series(raw[sensor], task)
+        table = origin_table(history, task, "test", (14,))
+        full = valid[sensor] = pd.DatetimeIndex(table.loc[table.valid, "origin"])
+        rows.extend((sensor, i, full[i].strftime(TIME_FORMAT)) for i in range(0, len(full), stride))
+        spacing[sensor] = sorted(set((np.diff(full[::stride]) / np.timedelta64(1, "h")).tolist()))
+    expected = pd.DataFrame(rows, columns=["sensor", "valid_position", "origin_utc"]).to_csv(index=False).encode()
+    if not rows or calendar.read_bytes() != expected:
+        raise ValueError("F4 CALENDAR DOES NOT MATCH ELIGIBILITY AND STRIDE")
+
+    paired = []
+    for model, days in ((llm, [14]), ("chronos2", [14, 28]), ("ag_snaive96", [28])):
+        if model not in records:
+            continue  # The January plan keeps missing models unavailable.
+        record = records[model]
+        directory = Path(record["dir"])
+        params = record["model_params"]
+        if (record["model"] != model or len(record["runs"]) != 1 or record["snapshot"] != identity
+                or record["settings"] != replay.SETTINGS or record.get("trained") or record.get("pooled")
+                or record["period"] != "test" or record["code"]["dirty"] is not False or not record["code"]["commit"]
+                or type(record["seed"]) is not int or record["seed"] != 0 or record.get("covariates")
+                or record.get("origin_stride", 1) != (stride if model == llm else 1)
+                or not set(days).issubset(record["context_days"]) or _point_only(record) != (model == llm)
+                or sha256_file(directory / "forecasts.csv.gz") != record["forecasts_sha256"]):
+            raise ValueError(f"INVALID F4 SOURCE {model}")
+        if model == llm:
+            required = dict(model_id=MISTRAL_7B[0], revision=MISTRAL_7B[1], dtype="float16", device_backend="cuda",
+                            multi_gpu=False, num_forecasts=5, batch_size=1, temperature=0.9, top_p=0.9,
+                            use_normalization=True, alpha=0.95, beta=0.3, aggregation="median", clipping=None)
+            if (set(record["counts"]) != set(valid) or record["context_days"] != days
+                    or any(k not in params or params[k] != v for k, v in required.items())):
+                raise ValueError("INVALID F4 MISTRAL SETTINGS OR ROSTER")
+        elif model == "chronos2":
+            if (params.get("model_id"), params.get("revision")) != CHRONOS2 or params.get("cross_learning") is not False:
+                raise ValueError("INVALID F4 CHRONOS SETTINGS")
+        elif params.get("model") != "SeasonalNaive" or params.get("hyperparameters", {}).get("seasonal_period") != 96:
+            raise ValueError("INVALID F4 DAILY REFERENCE")
+
+        # Verify the full source grid before slicing. Only retain the relevant cells of the long historical runs.
+        grid = {s: idx[::stride] if model == llm else idx for s, idx in valid.items() if s in record["counts"]}
+        if not grid:
+            continue
+        saved = pd.read_csv(directory / "origins.csv", parse_dates=["origin"], float_precision="round_trip")
+        if model == llm and set(saved.sensor) != set(grid):
+            raise ValueError("F4 SAVED ROSTER MISMATCH")
+        for sensor, selected in grid.items():
+            spec = json.loads(json.dumps(asdict(tasks[sensor])))
+            saved_task = record["tasks"][sensor]
+            if model != llm and record["task_set"] == "october" and "origin_stride" not in record:
+                # The two original comparators predate the optional January hall fields.
+                for key in ("train_start", "season_start"):
+                    if key not in saved_task:
+                        spec.pop(key)
+            if saved_task != spec:
+                raise ValueError(f"F4 TASK MISMATCH FOR {sensor}")
+            original = origin_table(histories[sensor], tasks[sensor], "test", tuple(record["context_days"]))
+            observed = saved[saved.sensor == sensor].drop(columns="sensor").reset_index(drop=True)
+            counts = record["counts"][sensor]
+            if (not observed.equals(original) or counts["valid"] != len(valid[sensor])
+                    or counts.get("evaluated", counts["valid"]) != len(selected)
+                    or not pd.DatetimeIndex(original.loc[original.valid, "origin"]).equals(valid[sensor])):
+                raise ValueError(f"F4 CALENDAR OR COUNT MISMATCH FOR {model} {sensor}")
+        labels = [f"{d}d" for d in days]
+
+        # Keep the original timestamps and all outcomes for each participating series.
+        def relevant(frame: pd.DataFrame) -> pd.DataFrame:
+            if model == llm:
+                return frame
+            return frame[frame.sensor.isin(grid) & frame.context.isin(labels)].copy()
+
+        scores = relevant(pd.read_csv(directory / "metrics.csv", parse_dates=["origin"], float_precision="round_trip"))
+        with pd.read_csv(directory / "forecasts.csv.gz", parse_dates=["origin", "timestamp"],
+                         float_precision="round_trip", chunksize=50000) as chunks:
+            forecasts = pd.concat([relevant(chunk) for chunk in chunks], ignore_index=True)
+        replay._grid(scores, grid, days, "horizon_steps", REPORT_STEPS, "F4 PREFIX")
+        replay._grid(forecasts, grid, days, "step", tuple(range(1, HORIZON + 1)), "F4 STEP")
+        if not forecasts.timestamp.equals(forecasts.origin + (forecasts.step - 1) * STEP):
+            raise ValueError("F4 TIMESTAMP MISMATCH")
+        for sensor, origins in grid.items():
+            if not len(origins):
+                continue
+            history = histories[sensor]
+            targets = np.array([target_window(history, o).to_numpy(dtype=float) for o in origins])
+            scales = np.array([seasonal_scale(scale_history(history, o, tasks[sensor]), SEASON) for o in origins])
+            for label in labels:
+                m = scores[(scores.sensor == sensor) & (scores.context == label)]
+                f = forecasts[(forecasts.sensor == sensor) & (forecasts.context == label)]
+                replay._verify_cell(record, sensor, label, origins, history, targets, scales, m, f)
+                if model == llm:
+                    fallback = f[f.status == "fallback"]
+                    previous = history.reindex(pd.DatetimeIndex(fallback.origin) - STEP)
+                    if not np.array_equal(fallback["q0.5"].to_numpy(), previous.to_numpy()):
+                        raise ValueError("F4 FALLBACK IS NOT THE LAST OBSERVATION")
+                paired.append(m[m.origin.isin(valid[sensor][::stride])].assign(model=model))
+    return pd.concat(paired, ignore_index=True), dict(stride=stride, spacing_hours=spacing,
+                                                     calendar_sha256=hashlib.sha256(expected).hexdigest())
+
+
 # The family tests at 24 h, per sensor both models ran on:
 # - DM on MAE (the family's test) and on QL (a second column; empty for point-only models);
 # - the mean MASE difference (model − against) with its 95 % intervals from the 7-day block bootstrap ("_block7",
@@ -583,7 +700,7 @@ def holm(pvalues: pd.Series) -> tuple[pd.Series, pd.Series]:
 #   DM_LONG_LAGS ("_28"). "verdict" is the primary wording (EWC), "bandwidth" the wording of the two lag settings.
 # A negative difference or statistic means the model's loss is lower.
 def family_tests(metrics: pd.DataFrame, records: dict[str, dict], tests: list[FamilyTest],
-                 planned: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+                 planned: Optional[pd.DataFrame] = None, f4: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     h = max(REPORT_STEPS)
     scope = {}
     if records and planned is not None and any(key in planned for key in FAMILY_SCOPE):
@@ -599,10 +716,11 @@ def family_tests(metrics: pd.DataFrame, records: dict[str, dict], tests: list[Fa
         if test.model not in records or test.against not in records:
             logger.warning(f"FAMILY TEST SKIPPED, model not in the report: {test}")
             continue
+        population = f4 if test.family == "F4" and f4 is not None else metrics
         losses = {}
         for loss in ("MAE", "QL", "MASE"):
-            losses[loss] = (_rows(metrics, test.model, test.context, h, loss).set_index(["sensor", "origin"])[loss],
-                            _rows(metrics, test.against, test.against_context, h, loss).set_index(
+            losses[loss] = (_rows(population, test.model, test.context, h, loss).set_index(["sensor", "origin"])[loss],
+                            _rows(population, test.against, test.against_context, h, loss).set_index(
                                 ["sensor", "origin"])[loss])
         own, other = losses["MAE"]
         sensors = sorted(set(own.index.get_level_values("sensor")) & set(other.index.get_level_values("sensor")))
@@ -1036,7 +1154,8 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
                 common: bool = False, families: Optional[list[FamilyTest]] = None,
                 snapshot_dir: Optional[Path] = None, aliases: Optional[dict[str, str]] = None,
                 sensors: Optional[dict[str, list[str]]] = None, picks: Optional[dict[str, Path]] = None,
-                fx: bool = False, january: bool = False, outages: Path | OutageFile | None = None) -> Path:
+                fx: bool = False, january: bool = False, outages: Path | OutageFile | None = None,
+                f4_calendar: Optional[Path] = None) -> Path:
     tasks = TASKS if tasks is None else tasks
     started = datetime.now(timezone.utc)
     report_dir = Path(out_root) / (report_id or f"{started:%Y-%m-%dT%H%M%SZ}_report")
@@ -1070,6 +1189,21 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
     if fx:
         _check_fx_inputs(records, metrics, snapshot_dir, families, planned, tasks)
         metrics = metrics.sort_values(["origin", "context"], kind="stable")
+    f4 = None
+    if any(name != "llmtime_mistral7b" and "llmtime_mistral7b" in record["sources"].values()
+           for name, record in records.items()):
+        raise ValueError("F4 MISTRAL MUST RETAIN ITS REGISTERED NAME")
+    if "llmtime_mistral7b" in records or f4_calendar is not None:
+        if (common or fx or snapshot_dir is None or f4_calendar is None or "llmtime_mistral7b" not in records
+                or first["task_set"] != ("january" if january else "october") or reference != ("ag_snaive96", 28)):
+            raise ValueError("F4 NEEDS THE MATCHED CALENDAR, SNAPSHOT AND DAILY REFERENCE WITHOUT GLOBAL INTERSECTION")
+        expected = FamilyTest("F4", "chronos2", "28d", "llmtime_mistral7b", "14d")
+        if [test for test in families or [] if test.family == "F4"] != [expected]:
+            raise ValueError("EXPECTED ONE FIXED F4 CONTRAST")
+        f4, metadata["f4"] = _f4_pairs(records, tasks, snapshot_dir, f4_calendar)
+        if not january and ("chronos2" not in records or not set(records["llmtime_mistral7b"]["counts"]).issubset(
+                records["chronos2"]["counts"])):
+            raise ValueError("MISSING OCTOBER F4 COMPARATOR")
     keep = None
     if common:
         metrics, keep = common_origins(metrics)
@@ -1078,7 +1212,7 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
     skill_table = skill(relative_table, tasks)
     dm_table = dm_tests(metrics, records, reference)
     dm_base_table = dm_base(metrics, records)
-    family_table = None if families is None else family_tests(metrics, records, families, planned)
+    family_table = None if families is None else family_tests(metrics, records, families, planned, f4)
     opened = None
     if snapshot_dir is not None:
         snapshot_id = json.loads((Path(snapshot_dir) / MANIFEST_NAME).read_text())["snapshot_id"]
@@ -1088,6 +1222,9 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
     negative, clipped = forecast_tables(records, metrics, tasks, keep, opened)
     cell_table = cell_table.merge(negative, on=KEYS, how="left")
     report_dir.mkdir(parents=True)
+    if f4 is not None:
+        cells(f4, records).to_csv(report_dir / "f4_paired.csv", index=False)
+        relative(f4, records, reference).to_csv(report_dir / "f4_relative.csv", index=False)
     cell_table.to_csv(report_dir / "cells.csv", index=False)
     relative_table.to_csv(report_dir / "relative.csv", index=False)
     skill_table.to_csv(report_dir / "skill.csv", index=False)
@@ -1118,6 +1255,10 @@ def make_report(run_dirs: list[Path], out_root: Path, reference: tuple[str, int]
                    "and time-of-day inputs. Neighbour attribution requires a solar control.\n\n"
                    f"Both Holm corrections include {len(planned)} planned contrasts. "
                    f"{available} have both DM tests. Full-run counts are in failures.csv.\n\n" + summary)
+    if f4 is not None:
+        summary += ("\nF4 uses the locked origins in f4_paired.csv and f4_relative.csv. Check n_failed before comparing "
+                    "means. Gaps in hours by sensor are in report.json. The two DM lags assume the original overlap "
+                    "convention even when issue times are farther apart.\n")
     (report_dir / "summary.md").write_text(summary)
     (report_dir / "report.json").write_text(json.dumps({
         **metadata, "report_id": report_dir.name, "runs": {m: r["run_id"] for m, r in records.items()},

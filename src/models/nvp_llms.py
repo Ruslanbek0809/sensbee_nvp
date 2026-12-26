@@ -450,7 +450,8 @@ def llmtime_samples(
     # Step 5: Parse the completions and filter out the invalid ones
     valid_samples = []
     counts = {"completions": len(completions), "parse_failed": 0, "filtered_a": 0, "filtered_b": 0,
-              "filtered_c": 0, "filtered_d": 0}
+              "filtered_c": 0, "filtered_d": 0, "parsed_clean": 0, "repaired": 0, "split": 0,
+              "repeated": 0, "truncated": 0, "other_repair": 0}
     
     # The bounds depend on whether the values are normalized
     if use_normalization:
@@ -476,16 +477,23 @@ def llmtime_samples(
     for i, completion in enumerate(completions):
         logger.info(f"FORECAST {i+1} RAW: {completion[:250]}...")
 
+        repairs: set[str] = set()
         parsed = deserialize_string(
             text=completion,
             settings=settings,
             expected_length=horizon,
+            repairs=repairs,
         )
 
         if parsed is None or len(parsed) == 0:
             logger.warning(f"FORECAST {i+1}: PARSING FAILED")
             counts["parse_failed"] += 1
             continue
+
+        # A parsed sample can need several repairs and still fail a filter.
+        counts["repaired" if repairs else "parsed_clean"] += 1
+        for repair in repairs:
+            counts[repair] += 1
 
         # Filter (a): out-of-bounds values
         if parsed.min() < min_bound or parsed.max() > max_bound:

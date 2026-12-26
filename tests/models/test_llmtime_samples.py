@@ -46,7 +46,8 @@ def test_every_parse_failure_and_filter_rule_is_counted():
 
     assert complete.call_args.kwargs["num_forecasts"] == 7 and complete.call_args.kwargs["steps"] == 96
     assert result.counts == {"completions": 7, "parse_failed": 1, "filtered_a": 1, "filtered_b": 1, "filtered_c": 1,
-                             "filtered_d": 1, "valid": 2}
+                             "filtered_d": 1, "valid": 2, "parsed_clean": 6, "repaired": 0, "split": 0,
+                             "repeated": 0, "truncated": 0, "other_repair": 0}
     np.testing.assert_allclose(result.samples[0], VALID[0] / 1000)  # on the model's (normalized) scale
     np.testing.assert_allclose(result.samples[1], VALID[1] / 1000)
     assert result.last_value == _series().iloc[-1]
@@ -85,3 +86,24 @@ def test_service_forecast_falls_back_to_the_last_value_and_still_clips_visitors(
                                              column_name="visitors_total")
     assert raw.min() < 0 and clipped.min() == 0
     np.testing.assert_array_equal(clipped, np.clip(raw, 0, None))
+
+
+# Split and tile one completion, trim extras, skip stray text and reject a repaired constant.
+def test_parser_repairs_overlap_without_changing_samples_or_filters():
+    raw = [_text(VALID[0]), "123145167189", _text([*VALID[1], 97]), "start " + _text(VALID[0]), "500", ""]
+    result = nvp_llms.llmtime_samples(_series(), 96, provider="local", num_forecasts=len(raw),
+                                      complete=lambda **kwargs: raw)
+    expected = [VALID[0], np.tile([123, 145, 167, 189], 24), VALID[1], VALID[0]]
+    np.testing.assert_array_equal(result.samples, np.asarray(expected) / 1000)
+    assert result.counts == {"completions": 6, "parse_failed": 1, "parsed_clean": 1, "repaired": 4,
+                             "split": 1, "repeated": 2, "truncated": 1, "other_repair": 1,
+                             "filtered_a": 0, "filtered_b": 1, "filtered_c": 0, "filtered_d": 0, "valid": 4}
+
+
+# The splitter itself can hit the horizon before the ordinary length check.
+def test_concatenated_output_truncated_inside_the_splitter():
+    raw = "123145167189" * 25
+    result = nvp_llms.llmtime_samples(_series(), 96, provider="local", num_forecasts=1,
+                                      complete=lambda **kwargs: [raw])
+    np.testing.assert_array_equal(result.samples[0], np.tile([.123, .145, .167, .189], 24))
+    assert result.counts["split"] == result.counts["truncated"] == result.counts["repaired"] == 1

@@ -278,6 +278,8 @@ def deserialize_string(
     settings: SerializerSettings,
     expected_length: Optional[int] = None,
     ignore_last: bool = False,
+    *,
+    repairs: Optional[set[str]] = None,
 ) -> Optional[np.ndarray]:
     if not text:
         logger.warning("EMPTY TEXT for deserialization")
@@ -292,12 +294,20 @@ def deserialize_string(
             # This works for comma-separated (46,67,113) and space-separated (62 72 82) outputs.
             pattern = r"-?\d+"
             matches = re.findall(pattern, clean_text)
+            # The legacy regex accepts output with stray text or missing fields.
+            if repairs is not None and matches and not re.fullmatch(r"-?\d+(?:(?:\s*,\s*|\s+)-?\d+)*,?", clean_text):
+                repairs.add("other_repair")
             
             # Fallback: if there is only one match and it is very long, the model probably
             # wrote the numbers without separators (e.g., "1051041031021011009998...")
             if len(matches) == 1 and len(matches[0]) > 10 and expected_length:
                 logger.debug(f"ATTEMPTING CHUNK SPLIT: {len(matches[0])} digits -> {expected_length} values")
-                matches = chunk_concatenated_digits(matches[0], expected_length)
+                digits = matches[0]
+                matches = chunk_concatenated_digits(digits, expected_length)
+                if repairs is not None:
+                    repairs.add("split")
+                    if sum(map(len, matches)) < len(digits):
+                        repairs.add("truncated" if len(matches) == expected_length else "other_repair")
                 logger.debug(f"CHUNKED INTO: {len(matches)} values")
             
             if ignore_last and len(matches) > 1:
@@ -334,6 +344,8 @@ def deserialize_string(
         
         if expected_length is not None:
             if len(result) < expected_length:
+                if repairs is not None:
+                    repairs.add("repeated")
                 # Repeat the generated pattern instead of padding with a constant.
                 # If the model wrote 60 of 96 values, tile the whole 60-step pattern until it reaches 96.
                 # This keeps the oscillations and avoids a flat tail that inflates MAE.
@@ -343,6 +355,8 @@ def deserialize_string(
                     result = np.concatenate([result, generated[:remaining]])
                 logger.debug(f"TILED OUTPUT FROM {len(generated)} to {expected_length}")
             elif len(result) > expected_length:
+                if repairs is not None:
+                    repairs.add("truncated")
                 result = result[:expected_length]
         
         return result

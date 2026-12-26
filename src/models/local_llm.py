@@ -364,6 +364,8 @@ def _get_usable_gpus(min_free_gb: float = 15.0) -> List[int]:
 #   - With 1 GPU (or only the CPU), it uses the single-device batched path.
 #   - GPUs used by other processes (< 15 GiB free) are skipped.
 #   - multi_gpu=False always uses the single-device path (one device, batch_size is honoured).
+#   - device (e.g. "cuda:0") pins the single-device path, whatever the free memory. The free memory falls once the model
+#     is loaded, so without a pin a later call can pick another device and load a second copy.
 def local_llm_completion(
     input_str: str,
     settings,  # SerializerSettings from serialize.py
@@ -377,10 +379,11 @@ def local_llm_completion(
     dtype: Optional[str] = None,
     revision: Optional[str] = None,
     multi_gpu: bool = True,
+    device: Optional[str] = None,
 ) -> List[str]:
     import torch
 
-    usable_gpus = _get_usable_gpus(min_free_gb=15.0)
+    usable_gpus = _get_usable_gpus(min_free_gb=15.0) if device is None else []
 
     if multi_gpu and len(usable_gpus) > 1 and num_forecasts > 1:
         try:
@@ -412,7 +415,7 @@ def local_llm_completion(
         temperature=temperature,
         top_p=top_p,
         cache_model=cache_model,
-        preferred_gpu=usable_gpus[0] if usable_gpus else None,
+        device=f"cuda:{usable_gpus[0]}" if usable_gpus else device,
         dtype=dtype,
         revision=revision,
     )
@@ -428,14 +431,13 @@ def _generate_forecasts_single_device(
     temperature: float,
     top_p: float,
     cache_model: bool,
-    preferred_gpu: Optional[int] = None,
+    device: Optional[str] = None,
     dtype: Optional[str] = None,
     revision: Optional[str] = None,
 ) -> List[str]:
     import torch
 
-    device_arg = f"cuda:{preferred_gpu}" if preferred_gpu is not None else None
-    model, tokenizer = load_local_model(model_name, cache=cache_model, device=device_arg, dtype=dtype,
+    model, tokenizer = load_local_model(model_name, cache=cache_model, device=device, dtype=dtype,
                                         revision=revision)
 
     input_tokens = tokenizer.encode(input_str, add_special_tokens=False)

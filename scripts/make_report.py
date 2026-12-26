@@ -12,6 +12,8 @@
 # It needs the bench venv (statsmodels for the DM tests).
 # --common-origins builds every table on the (sensor, origin) pairs that all runs evaluated.
 # Example: a model run on an origin subset, compared with the others on exactly those origins.
+# Mistral instead requires --snapshot and --f4-calendar with the approved ordered CSV. Only its F4 comparison
+# uses that calendar. f4_paired.csv and f4_relative.csv include the 14-day sensitivity and 28-day reference.
 # --fx uses only the fixed October DWD family on common origins. Otherwise the defaults are added
 # (benchmark.report.default_families, 28-day context); --test adds one chosen on validation, e.g. F5 or F7.
 # --snapshot gives the halls' open-slot coverage (COV80_open).
@@ -81,7 +83,10 @@ def main() -> None:
     parser.add_argument("--peer-snapshot", type=Path, help="the other network's snapshot for the full padding gate")
     parser.add_argument("--peer-outages", type=Path, help="the other network's outage file (January)")
     parser.add_argument("--padded-lock", type=Path, help="verified release inventory (padded mode, and every January neighbour report)")
+    parser.add_argument("--f4-calendar", type=Path, help="locked sensor, valid_position and origin_utc CSV for Mistral")
     args = parser.parse_args()
+    if args.f4_calendar and (args.task_set not in (None, "october", "january") or args.neighbours or args.fx):
+        parser.error("--f4-calendar is only for October and January Mistral comparisons")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.task_set == "seasons":
         if (not args.snapshot or not args.peer_snapshot or args.neighbours or args.bundle or args.padded_lock
@@ -151,7 +156,7 @@ def main() -> None:
                          for family, model, against in args.test]
     report_dir = make_report(runs, args.out, REFERENCE, tasks=tasks, common=args.common_origins, families=families,
                              snapshot_dir=args.snapshot, aliases=aliases, sensors=sensors, picks=picks, fx=args.fx,
-                             january=january, outages=args.outages)
+                             january=january, outages=args.outages, f4_calendar=args.f4_calendar)
     print((report_dir / "summary.md").read_text())
     print(f"REPORT WRITTEN to {report_dir}", file=sys.stderr)
 

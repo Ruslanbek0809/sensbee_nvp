@@ -1147,3 +1147,144 @@ def test_the_january_plan_has_the_protocol_family_sizes(halls, sizes):
     trained = plan[(plan.family == "F3") & plan.against.str.endswith("_tuned")].set_index("sensor").against
     assert trained.to_dict() == {name: "ag_patchtst_tuned" if task.kind == "regular" else "ag_direct_tabular_tuned"
                                  for name, task in roster.items()}
+
+
+# Real harness files with a point-only LLM, on a synthetic station and hall with 61 eligible issues each over 16 days
+# (EWC needs 14).
+# Every model and context forecasts something else: the reference yesterday, Chronos-2 the mean of its context, the LLM
+# the last value.
+@pytest.fixture
+def f4_runs(tmp_path, monkeypatch):
+    from benchmark import report, runner
+    from benchmark.models import CHRONOS2, MISTRAL_7B
+    from benchmark.models.llmtime_models import llmtime_forecaster
+
+    monkeypatch.setattr(report, "JANUARY_LLM_SENSORS", ("W", "V"))
+    monkeypatch.setattr(runner, "git_state", lambda: dict(repo="sensbee_nvp", dirty=False, commit="a" * 40))
+    monkeypatch.setitem(globals(), "TIMES", pd.date_range("2026-01-01", "2026-02-15", freq="15min", inclusive="left"))
+    visitors = np.random.default_rng(0).integers(0, 50, len(TIMES)).astype(float)
+    directory, _ = _snapshot(tmp_path, visitors=visitors)
+    tasks = {"W": SensorTask("temperature", "AVG", "regular", "2026-01-30", "2026-02-15"),
+             "V": SensorTask("visitors_total", "MAX", "visitors", "2026-01-30", "2026-02-15")}
+    root = tmp_path / "runs"
+
+    def mean_forecaster(contexts, horizon, levels, seed):
+        return np.stack([np.full((horizon, len(levels)), c.mean()) for c in contexts]), ["ok"] * len(contexts)
+    ref = run(seasonal_naive_forecaster(96), "ag_snaive96", directory, root, tasks=tasks, context_days=(28,),
+              model_params=dict(point_only=False, model="SeasonalNaive", hyperparameters=dict(seasonal_period=96)))
+    c2 = run(mean_forecaster, "chronos2", directory, root, tasks=tasks, context_days=(14, 28),
+             model_params=dict(point_only=False, model_id=CHRONOS2[0], revision=CHRONOS2[1], cross_learning=False))
+
+    # All but one origin return genuine last-value fallback, or one failed origin if requested.
+    def make(stride, fail=False, bad_fallback=False):
+        params = llmtime_forecaster(*MISTRAL_7B, complete=lambda **kw: [])[1]
+        params["device_backend"] = "cuda"
+
+        def predict(contexts, horizon, levels, seed):
+            values, _ = naive_forecaster(contexts, horizon, levels, seed)
+            if bad_fallback:
+                values[0] += 1
+            if fail:
+                values[0] = np.nan
+            return values, ["fallback"] * len(contexts)
+
+        llm = run(predict, "llmtime_mistral7b", directory, root, tasks=tasks, context_days=(14,),
+                  origin_stride=stride, model_params=params)
+        calendar = tmp_path / "selected.csv"
+        pd.concat([pd.DataFrame({"sensor": sensor, "valid_position": range(0, 61, stride),
+                                 "origin_utc": pd.date_range("2026-01-30", periods=61, freq="6h")[::stride]})
+                   for sensor in tasks]).to_csv(calendar, index=False, date_format="%Y-%m-%dT%H:%M:%S.%f")
+        families = default_families({"chronos2", "llmtime_mistral7b"}, ("ag_snaive96", 28),
+                                    {"chronos2": (28,)}, {"llmtime_mistral7b": (14,)})
+        return dict(run_dirs=[ref, c2, llm], out_root=tmp_path / "reports", reference=("ag_snaive96", 28),
+                    tasks=tasks, snapshot_dir=directory, families=families, f4_calendar=calendar)
+    return make
+
+
+# The formal contrast uses only 28 d Chronos. The paired table also carries 14 d and yesterday.
+# The expected losses come straight from the metrics files of the runs.
+@pytest.mark.parametrize("stride,failed", [(1, False), (2, False), (2, True)])
+def test_f4_uses_only_its_locked_calendar(f4_runs, stride, failed):
+    from benchmark.inference import ewc
+    options = f4_runs(stride, failed)
+    report = make_report(**options)
+    family = pd.read_csv(report / "families.csv").set_index(["family", "sensor"]).sort_index()
+    assert family.loc["F1"].n_origins.eq(61).all() and family.loc["F4"].n_origins.eq(len(range(0, 61, stride))).all()
+    assert family.loc["F4"].context.eq("28d").all()
+    assert set(family.index) == {(f, s) for f in ("F1", "F4") for s in ("V", "W")}
+    paired = pd.read_csv(report / "f4_paired.csv")
+    origins = pd.date_range("2026-01-30", periods=61, freq="6h")[::stride]
+    source = pd.concat([pd.read_csv(folder / "metrics.csv", parse_dates=["origin"]).assign(model=model)
+                        for folder, model in zip(options["run_dirs"], ("ag_snaive96", "chronos2", "llmtime_mistral7b"))])
+    source = source[(source.horizon_steps == 96) & source.origin.isin(origins)].set_index(
+        ["model", "context", "sensor", "origin"]).sort_index()
+    rows = paired[paired.horizon_steps == 96].set_index(["model", "context", "sensor"]).sort_index()
+    expected = source.groupby(level=[0, 1, 2]).MAE.mean()  # leaves the failed origins out, as the table does
+    pd.testing.assert_series_equal(rows.MAE, expected)
+    assert expected.groupby(level="sensor").nunique().eq(4).all()  # no two models or contexts share a loss
+    assert set(zip(paired.model, paired.context)) == {("chronos2", "14d"), ("chronos2", "28d"),
+                                                       ("ag_snaive96", "28d"), ("llmtime_mistral7b", "14d")}
+    assert (paired.n_origins + paired.n_failed).eq(len(range(0, 61, stride))).all()
+    assert paired[paired.model == "llmtime_mistral7b"].n_failed.eq(int(failed)).all()
+    assert paired[paired.model == "llmtime_mistral7b"].COV80.isna().all()
+    own, other = source.loc[("chronos2", "28d")], source.loc[("llmtime_mistral7b", "14d")]
+    if failed:
+        assert family.loc["F4"][["MASE_difference", "pvalue_holm_ewc"]].isna().all(axis=None)
+    else:
+        effect = own.MASE.groupby("sensor").mean() - other.MASE.groupby("sensor").mean()
+        assert family.loc["F4"].MASE_difference.to_numpy() == pytest.approx(effect.to_numpy())
+        raw = pd.Series([ewc(own.MAE[s], other.MAE[s])["pvalue"] for s in ("V", "W")])
+        assert raw.notna().all() and family.loc["F4"].pvalue_ewc.to_numpy() == pytest.approx(raw.to_numpy())
+        assert family.loc["F4"].pvalue_holm_ewc.to_numpy() == pytest.approx(holm(raw)[0].to_numpy())
+    assert json.loads((report / "report.json").read_text())["f4"]["stride"] == stride
+
+
+# A plausible subset still fails when a source, its key grid or the prescribed positions change.
+@pytest.mark.parametrize("change", ["missing", "extra", "scale", "calendar", "stride", "forecast", "seed", "origin", "wrong_position",
+                                    "wrong_context", "task", "fallback", "alias"])
+def test_f4_refuses_an_altered_pair(f4_runs, change):
+    options = f4_runs(2, bad_fallback=change == "fallback")
+    folder = options["run_dirs"][-1]
+    if change in ("missing", "extra", "scale"):
+        data = pd.read_csv(folder / "metrics.csv")
+        if change == "missing":
+            data = data.iloc[3:]
+        elif change == "extra":
+            data = pd.concat([data, data.iloc[:3]])
+        else:
+            data.loc[0, "scale"] *= 2
+        data.to_csv(folder / "metrics.csv", index=False)
+    elif change == "calendar":
+        path = options["f4_calendar"]
+        path.write_text(path.read_text().replace("W,2,", "W,3,"))
+    elif change == "task":
+        path = folder / "run.json"
+        record = json.loads(path.read_text())
+        record["tasks"]["W"]["test_start"] = "2026-01-31"
+        path.write_text(json.dumps(record))
+    elif change == "alias":
+        options["aliases"] = {str(folder): "other"}
+        options["f4_calendar"] = None
+    elif change == "fallback":
+        pass  # The forged fallback has internally consistent metrics and forecast hashes.
+    elif change == "origin":
+        path = folder / "origins.csv"
+        path.write_text(path.read_text().replace(",True,ok,", ",False,excluded,", 1))
+    elif change == "wrong_position":
+        options["families"].append(FamilyTest("F4", "chronos2", "14d", "llmtime_mistral7b", "14d"))
+    elif change == "wrong_context":
+        path = folder / "run.json"
+        record = json.loads(path.read_text())
+        record["counts"]["W"]["evaluated"] += 1
+        path.write_text(json.dumps(record))
+    elif change == "forecast":
+        with (folder / "forecasts.csv.gz").open("ab") as stream:
+            stream.write(b"changed")
+    else:
+        path = folder / "run.json"
+        record = json.loads(path.read_text())
+        record["origin_stride" if change == "stride" else "seed"] = 1
+        path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="F4|GRID|SCALE"):
+        make_report(**options)
+    assert not options["out_root"].exists()
