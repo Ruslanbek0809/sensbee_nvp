@@ -1,5 +1,5 @@
 #!/bin/bash
-# October LLMTime. Run on the GPU node, using absolute paths and a fresh receipt outside the checkout.
+# October LLMTime. Run inside a one-GPU LSF BatchGPU job, using absolute paths and a fresh receipt outside the checkout.
 # gates COMMIT SNAPSHOT RECEIPT
 # run   COMMIT SNAPSHOT RECEIPT APPROVED_RECEIPT_SHA256 OUT_ROOT
 # The separate run command requires the owner's approval of the budget and selected calendar.
@@ -14,24 +14,28 @@ fi
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
 export HF_HOME=${HF_HOME:-"$PWD/hf_cache"}
 export TRANSFORMERS_CACHE="$HF_HOME"
-export CUDA_DEVICE_ORDER=PCI_BUS_ID
-for attempt in {0..12}; do
-    gpu=$(nvidia-smi --query-gpu=index,name,memory.free --format=csv,noheader,nounits |
-        awk -F', *' '$1 ~ /^[0-9]+$/ && $2 ~ /A100/ && $3 ~ /^[0-9]+$/ && $3+0 >= 30000 && $3+0 > best {
-            best=$3+0; id=$1
-        } END {if (best) print id}')
-    if [[ -n "$gpu" ]]; then break; fi
-    if [[ $attempt == 12 ]]; then echo "NO A100 WITH 30000 MiB FREE" >&2; exit 1; fi
-    sleep 300
-done
-export CUDA_VISIBLE_DEVICES="$gpu"
+# LSF owns the mask and ordering. Never enumerate host GPUs or replace a missing allocation.
+uuid='^GPU-[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
+if [[ ! ${LSB_JOBID:-} =~ ^[1-9][0-9]*$ || ${LSB_QUEUE:-} != BatchGPU ||
+      ! ( ${CUDA_VISIBLE_DEVICES:-} =~ ^[0-9]+$ || ${CUDA_VISIBLE_DEVICES:-} =~ $uuid ) ]]; then
+    echo "EXPECTED ONE LSF BatchGPU DEVICE IN CUDA_VISIBLE_DEVICES" >&2
+    exit 1
+fi
+if [[ ! -x venv-bench/bin/python ]]; then
+    echo "venv-bench/bin/python IS NOT EXECUTABLE ON THIS HOST. CHECK THE PYTHON 3.12 TARGET" >&2
+    exit 1
+fi
 exec venv-bench/bin/python -IBu - "$@" <<'PY'
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import sys
 import time
+
+if sys.version_info[:2] != (3, 12):
+    raise SystemExit("EXPECTED THE PYTHON 3.12 BENCHMARK ENVIRONMENT")
 
 sys.path.insert(0, str(Path.cwd()))
 from benchmark.models import LLMTIME, MISTRAL_7B, library_versions
@@ -74,8 +78,29 @@ for name, expected in files.items():
         raise SystemExit(f"CHECKPOINT FILE MISMATCH {name}")
 
 import torch
-if torch.cuda.device_count() != 1 or "A100" not in torch.cuda.get_device_name(0):
-    raise SystemExit("EXPECTED ONE VISIBLE A100")
+if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+    raise SystemExit("EXPECTED ONE VISIBLE CUDA DEVICE")
+name = torch.cuda.get_device_name(0)
+if "A100" not in name.replace("-", " ").split():
+    raise SystemExit(f"EXPECTED A100 ON cuda:0, GOT {name}")
+
+# Gates and run can land on different hosts. The job log keeps the worker's identity, outside the receipt comparison.
+try:
+    driver = Path("/proc/driver/nvidia/version").read_text().partition("\n")[0].strip() or "unknown"
+except (OSError, UnicodeError):
+    driver = "unknown"
+print("WORKER", json.dumps(dict(host=platform.node(), job=os.environ["LSB_JOBID"], gpu=name,
+                                driver=driver, python=platform.python_version())), flush=True)
+
+# Only logical device zero is in the allocation. Check now and after at most twelve five-minute waits.
+for attempt in range(13):
+    free, _ = torch.cuda.mem_get_info(0)
+    if free >= 30000 * 2**20:
+        break
+    if attempt == 12:
+        raise SystemExit("ASSIGNED A100 HAS LESS THAN 30000 MiB FREE")
+    time.sleep(300)
+
 frames = load_snapshot(snapshot)
 series, dates = {}, {}
 for sensor, size in (("STUTZERBACH_WEATHER_STATION", 213), ("EISHALLE", 221)):

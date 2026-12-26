@@ -1,6 +1,40 @@
 # HPC Cluster README
 
-## Architecture
+## October LLMTime on LSF
+
+Use `hpc_setup/jobs/llmtime.sh` only inside a single-GPU `BatchGPU` job. The older direct-login,
+multi-GPU and `nohup` examples below do not apply. Other job scripts that choose a GPU themselves
+are unsafe under LSF.
+
+1. Deploy a clean commit with its `COMMIT` file to a new release directory. Verify the files and
+   the October snapshot. Set `HF_HOME` to the verified offline cache before starting the job.
+2. Check `venv-bench/bin/python` **on the worker**. Its Python 3.12 target must be executable there.
+   A shared environment can look intact on the login node and have a broken interpreter link on
+   the worker. Check available modules and verify the pinned packages, imports and CUDA together.
+   Never redirect a 3.12 environment to Python 3.11.
+3. From a login shell, `batch.1gpu` has dispatched a diagnostic script to `BatchGPU`. Confirm the
+   site's GPU model constraints and memory allowance before submitting the benchmark. A request
+   for `gmem=24G` alone does not establish that the job may use 30,000 MiB.
+4. In the batch script, use absolute paths and invoke the two modes in **separate jobs**.
+   First use `bash "$release/hpc_setup/jobs/llmtime.sh" gates "$commit" "$snapshot" "$receipt"`
+   with a fresh receipt outside the checkout. Review the measurements, calendar, budget and
+   receipt SHA-256. Only after approval use
+   `bash "$release/hpc_setup/jobs/llmtime.sh" run "$commit" "$snapshot" "$receipt" "$digest" "$out"`.
+   Use a new output directory outside the release and snapshot.
+
+Leave `CUDA_VISIBLE_DEVICES` and `CUDA_DEVICE_ORDER` exactly as supplied by LSF. The job requires
+a positive `LSB_JOBID`, `LSB_QUEUE=BatchGPU`, and one GPU index or full GPU UUID. PyTorch must
+see exactly one A100. Both modes check free memory on logical `cuda:0` immediately and then every
+five minutes for up to one hour. Below 30,000 MiB at the final check the job stops. It never
+switches devices. The exact PyTorch device name must match the gate receipt, including the A100
+variant. If the scheduler assigns another type, stop and check placement with the cluster team.
+
+The wait covers low free memory only. If CUDA cannot open the GPU, for example because another
+process holds it in `exclusive_process` mode, the job stops immediately with the CUDA error.
+Each job prints a `WORKER` line with its host, job ID, GPU, driver and Python version. Keep both
+job logs with the receipt and the run folder. The receipt and `run.json` do not name the host or driver.
+
+## Legacy architecture
 
 - **Login node (makalu48):** Has internet access. Downloads model weights from Hugging Face into shared `/scratch` storage.
 - **GPU node (makalu86):** 4× NVIDIA A100 (40 GB VRAM each), no internet access. Sets `HF_HUB_OFFLINE=1` so transformers loads weights from disk.
@@ -172,7 +206,7 @@ The harness (`scripts/run_harness.py`) runs from the same deployed copy, with it
 4. **Pinned weights** on the login node, into `$HF_HOME`: `python hpc_setup/download_models.py --pinned chronos2 mistral7b llama2_7b` (Llama 2 needs its licence accepted on Hugging Face and `huggingface-cli login` first). Each file's SHA-256 is checked against the Hub.
 5. **Runs** on the GPU node with `HF_HUB_OFFLINE=1` and the same `scripts/run_harness.py` commands as on the Mac.
    GPU node check 2026-10-26 (makalu86): 4× A100-PCIE-40GB shared with other users, no scheduler, Python 3.12.15 (`python3` is 3.6.8), no internet.
-6. **Job scripts** (`hpc_setup/jobs/`): each takes the GPU with the most free memory, refuses to start below a minimum, and stops at the first failed run. There is no queue, so start them under `nohup` from the GPU node; they keep running when the ssh session drops:
+6. **Legacy job scripts (outside LSF only)**. These scripts select a GPU by free memory. The following historical example does not apply to `llmtime.sh` or to scheduled jobs.
    ```bash
    ssh -J ruha6285@cslogin.tu-ilmenau.de ruha6285@makalu86
    cd /scratch/ruha6285/sensbee_nvp && mkdir -p /scratch/ruha6285/benchmark_data/logs
