@@ -6,7 +6,8 @@
 # - --generate-causal: forecasts for the causal history, one origin per call. The only mode that runs a model.
 # - --select: all settings on the validation period of one history. The causal selection is the one that counts, the
 #   benchmark one is a diagnostic.
-# - --replay: the locked settings on the test period of one history, starting from its own validation states.
+# - --replay: the locked settings on the test period of one history, starting from its own validation states. With
+#   --period january on the period after the October snapshot, starting from the states of the October replay.
 # - --by-history: the factor each history length needs (descriptive).
 #
 # Nothing falls back: a missing file, a source of another period or an option of another mode stops the command.
@@ -15,6 +16,10 @@
 # - Everything on the test period needs the causal selection and its approval: {"selection_sha256",
 #   "benchmark_sums_sha256", "approved_by", "approved_on"}. benchmark_sums_sha256 is the hash of the SHA256SUMS of the
 #   benchmark selection folder, or null while there is none.
+# - The later period also needs --previous-snapshot (the October snapshot; its rows must be in the later one unchanged)
+#   and --outages (benchmark/tasks.py:load_outages), which must name the same outages as the availability file. Its
+#   approval has two more fields, october_causal_sums_sha256 and october_benchmark_sums_sha256: the hashes of the
+#   SHA256SUMS of the two October replays. Only its causal history can confirm claim 6b.
 #
 # Output: scope.json says what the folder is, SHA256SUMS covers every file that a repeat must reproduce, and run.json
 # holds the time, the machine and the code. SHA256SUMS is written last, so a folder without it is incomplete.
@@ -29,7 +34,12 @@
 #   feedback_bands.py --by-history --snapshot <S> --sources <json> --results <runs> --selection <folder> \
 #       --approval <json> --out <new>
 # The benchmark history takes --sources and --results in place of --availability and --causal, and its replay also
-# --states <benchmark selection folder>.
+# --states <benchmark selection folder>. The later period, where --continues replaces --states:
+#   feedback_bands.py --generate-causal --period january --snapshot <J> --previous-snapshot <S> --outages <json> \
+#       --availability <json> --selection <folder> --approval <json> --authorization <json> --out <new>
+#   feedback_bands.py --replay --period january --trajectory causal --snapshot <J> --previous-snapshot <S> \
+#       --outages <json> --availability <json> --causal <folder> --selection <folder> --approval <json> \
+#       --continues <October replay folder> --out <new>
 
 import argparse
 import dataclasses
@@ -54,7 +64,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from benchmark import feedback_replay as fr, feedback_report as report, tasks  # noqa: E402
 from benchmark.feedback import RECIPES  # noqa: E402
 from benchmark.snapshot import TIME_FORMAT, git_state, load_snapshot, sha256_file, write_raw_csv  # noqa: E402
-from benchmark.tasks import STEP, check_season_output, period_bounds  # noqa: E402
+from benchmark.tasks import (  # noqa: E402
+    STEP, OutageFile, SensorTask, check_season_output, period_bounds, read_outages,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +89,12 @@ def needed(args: argparse.Namespace) -> set[str]:
         out |= HISTORY[args.trajectory]
         if args.mode == "replay" and args.trajectory == "benchmark":
             out.add("states")
-    if args.mode == "generate_causal" and args.period == "test":
+    if args.mode == "generate_causal" and args.period in ("test", fr.LATER):
         out |= {"selection", "approval"}
+    if args.mode in ("generate_causal", "replay") and args.period == fr.LATER:
+        out |= {"period", "previous_snapshot", "outages"}
+        if args.mode == "replay":
+            out = out - {"states"} | {"continues"}
     return out
 
 
@@ -91,9 +107,10 @@ def parse(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="a new folder")
     parser.add_argument("--trajectory", choices=fr.TRAJECTORIES)
-    parser.add_argument("--period", choices=fr.PERIODS)
+    parser.add_argument("--period", choices=(*fr.PERIODS, fr.LATER))
     parser.add_argument("--limit", type=int, help="generate only the first issues per sensor and recipe (timing)")
-    for name in ("sources", "results", "availability", "authorization", "causal", "selection", "approval", "states"):
+    for name in ("sources", "results", "availability", "authorization", "causal", "selection", "approval", "states",
+                 "previous-snapshot", "outages", "continues"):
         parser.add_argument(f"--{name}", type=Path)
     args = parser.parse_args(argv)
     given = {k for k, v in vars(args).items() if v is not None} - {"mode", "snapshot", "out"}
@@ -137,10 +154,38 @@ def check_decision(decision: dict, fields: set[str], name: str) -> dict:
     return decision
 
 
+# What the later period adds: its tasks, the main sensors without one and why, the outage file, and the identity of the
+# October snapshot that the settings and starting states come from.
+@dataclasses.dataclass(frozen=True)
+class Later:
+    roster: dict[str, SensorTask]
+    absent: dict[str, str]
+    outages: OutageFile
+    previous: dict
+
+    # How the output folders name it.
+    @property
+    def scope(self) -> dict:
+        return {"previous_snapshot": self.previous, "outages_sha256": self.outages.sha256, "absent": self.absent}
+
+
+# Reads and checks the later period's inputs. None for the other periods.
+def read_later(args: argparse.Namespace, frames: dict) -> Optional[Later]:
+    if args.period != fr.LATER:
+        return None
+    until = pd.Timestamp(json.loads((args.previous_snapshot / "manifest.json").read_text())["until"])
+    fr.check_history(load_snapshot(args.previous_snapshot), frames, until)
+    outages = read_outages(args.outages)
+    return Later(*fr.later_tasks(args.snapshot, outages, frames), outages, fr.snapshot_identity(args.previous_snapshot))
+
+
 # The locked picks per recipe from the causal selection, after checking the owner's approval of exactly this file.
 def read_selection(args: argparse.Namespace, snapshot: dict) -> tuple[dict, dict, dict]:
     read_folder(args.selection, "select", trajectory="causal", period="validation", snapshot=snapshot)
-    approval = read_decision(args.approval, {"selection_sha256", "benchmark_sums_sha256"})
+    fields = {"selection_sha256", "benchmark_sums_sha256"}
+    if args.period == fr.LATER:
+        fields |= {f"october_{name}_sums_sha256" for name in fr.TRAJECTORIES}
+    approval = read_decision(args.approval, fields)
     data = (args.selection / "selection.json").read_bytes()
     if approval["selection_sha256"] != hashlib.sha256(data).hexdigest():
         raise ValueError("THE APPROVAL IS FOR ANOTHER SELECTION")
@@ -204,8 +249,8 @@ def source_path(root: Path, name: str) -> Path:
 
 # The stored runs of the source inventory: {"runs": [{"recipe", "period", "run", "files": {name: sha256}}], "fixed":
 # [...]}. Returns the checked cells per (recipe, period) for the wanted ones.
-def read_sources(args: argparse.Namespace, wanted: set[tuple[str, str]],
-                 frames: dict) -> tuple[dict, dict, list[dict]]:
+def read_sources(args: argparse.Namespace, wanted: set[tuple[str, str]], frames: dict,
+                 later: Optional[Later] = None) -> tuple[dict, dict, list[dict]]:
     inventory = json.loads(args.sources.read_text())
     entries = {}
     for entry in inventory["runs"]:
@@ -216,8 +261,9 @@ def read_sources(args: argparse.Namespace, wanted: set[tuple[str, str]],
     missing = sorted(wanted - set(entries))
     if missing:
         raise ValueError(f"NO SOURCE for {missing}")
+    own = None if later is None else (later.roster, later.outages)
     cells = {key: fr.read_run(source_path(args.results, entries[key]["run"]), entries[key]["files"], *key,
-                              args.snapshot, frames)
+                              args.snapshot, frames, own)
              for key in sorted(wanted)}
     return cells, {key: entries[key] for key in sorted(wanted)}, inventory.get("fixed", [])
 
@@ -230,6 +276,7 @@ class Replayed:
     log: fr.Log
     truth: pd.Series
     end: pd.Timestamp
+    task: SensorTask
     restart_checked: bool = False
 
 
@@ -263,19 +310,24 @@ def check_generation(folder: Path, scope: dict, calls: int) -> None:
 
 
 # decide(), observe(), forecast() per (sensor, recipe) of one history and period, and what identifies the source.
-def history_source(args: argparse.Namespace, period: str, snapshot: dict, frames: dict) -> tuple[dict, dict]:
-    pairs = [(sensor, recipe) for recipe, sensors in fr.populations().items() for sensor in sensors]
+def history_source(args: argparse.Namespace, period: str, snapshot: dict, frames: dict,
+                   later: Optional[Later] = None) -> tuple[dict, dict]:
+    roster, window = (tasks.TASKS, period) if later is None else (later.roster, "test")
+    pairs = [(sensor, recipe) for recipe, sensors in fr.populations().items() for sensor in sensors if sensor in roster]
     if args.trajectory == "benchmark":
-        cells, entries, _ = read_sources(args, {(recipe, period) for recipe in RECIPES}, frames)
+        cells, entries, _ = read_sources(args, {(recipe, period) for _, recipe in pairs}, frames, later)
         parts = {}
         for s, r in pairs:
             cell = cells[r, period][s, fr.CONTEXT]
-            feed = fr.Feed(frames, s, tasks.TASKS[s], r)
-            parts[s, r] = feed, *fr.benchmark(feed, period, cell.context_days), cell.forecast
+            feed = fr.Feed(frames, s, roster[s], r)
+            parts[s, r] = feed, *fr.benchmark(feed, window, cell.context_days), cell.forecast
         return parts, {"runs": [entries[key] for key in sorted(entries)]}
     availability = fr.load_availability(args.availability, snapshot["id"])
+    if later is not None:
+        fr.check_outages(availability, later.outages, snapshot["id"])
     scope = read_folder(args.causal, "generate_causal", period=period, snapshot=snapshot, partial=False, limit=None,
-                        trajectory="causal", numerical_path=SINGLE, seed=0, availability_sha256=availability.sha256)
+                        trajectory="causal", numerical_path=SINGLE, seed=0, availability_sha256=availability.sha256,
+                        **({} if later is None else later.scope))
     source = fr.read_causal(args.causal / "issues.csv", args.causal / "forecasts.csv.gz")
     check_generation(args.causal, scope, len(source.raw))
     ledger = source.ledger.set_index(["sensor", "recipe", "issue"])
@@ -283,9 +335,9 @@ def history_source(args: argparse.Namespace, period: str, snapshot: dict, frames
     for s, r in pairs:
         # Only retrospective scoring sees the complete list. Decisions use the prefix and dated availability.
         exclusions = tuple((str(o.start), str(o.end), "outage") for o in availability.outages if o.sensor == s)
-        feed = fr.Feed(frames, s, dataclasses.replace(tasks.TASKS[s], exclusions=exclusions), r)
+        feed = fr.Feed(frames, s, dataclasses.replace(roster[s], exclusions=exclusions), r)
         decide, observe = fr.causal(feed, r, availability)
-        for now in fr.scheduled_issues(*period_bounds(tasks.TASKS[s], period)):
+        for now in fr.scheduled_issues(*period_bounds(roster[s], window)):
             scheduled += 1
             key = s, r, now
             if key not in ledger.index:
@@ -334,7 +386,7 @@ def check_restart(saved: Path, whole: Replayed, start: pd.Timestamp, parts: tupl
 def replay_all(parts: dict, period: str, positions: dict, verify_restart: bool) -> dict:
     out = {}
     for (sensor, recipe), part in parts.items():
-        start, end = period_bounds(tasks.TASKS[sensor], period)
+        start, end = period_bounds(part[0].task, period)
         issues = fr.scheduled_issues(start, end)
         middle = issues[len(issues) // 2]
         with tempfile.TemporaryDirectory() as folder:
@@ -345,7 +397,7 @@ def replay_all(parts: dict, period: str, positions: dict, verify_restart: bool) 
                     fr.checkpoint(saved, position)
 
             position, log = fr.replay(positions[sensor, recipe], start, end, *part[1:], after)
-            out[sensor, recipe] = Replayed(position, log, part[0].truth(end), end)
+            out[sensor, recipe] = Replayed(position, log, part[0].truth(end), end, part[0].task)
             if saved.exists():
                 check_restart(saved, out[sensor, recipe], start, part)
                 out[sensor, recipe].restart_checked = True
@@ -360,7 +412,7 @@ def tables(replayed: dict, trajectory: str) -> dict[str, pd.DataFrame]:
         rows = {"issues": one.log.issues, "contributions": one.log.contributions + fr.waiting_rows(one.position),
                 "trajectory": one.log.trajectory}
         found = {name: pd.DataFrame(value) for name, value in rows.items()}
-        found["scores"] = report.score(one.log, one.truth, tasks.TASKS[sensor], one.end)
+        found["scores"] = report.score(one.log, one.truth, one.task, one.end)
         for name, frame in found.items():
             if len(frame):
                 frame.insert(0, "trajectory", trajectory)
@@ -432,15 +484,19 @@ def run_generate(args: argparse.Namespace, snapshot: dict, frames: dict) -> tupl
         raise ValueError(f"NOT AUTHORIZED: {wrong or 'uncommitted code'}")
     if os.environ.get("HF_HUB_OFFLINE") != "1":
         raise ValueError("SET HF_HUB_OFFLINE=1: generation uses the local model only")
-    if args.period == "test":
-        read_selection(args, snapshot)
-    pairs = [(s, r) for r, sensors in fr.populations().items() for s in sensors]
-    feeds = {(s, r): fr.Feed(frames, s, tasks.TASKS[s], r) for s, r in pairs}
+    later = read_later(args, frames)
+    if later is not None:
+        fr.check_outages(availability, later.outages, snapshot["id"])
+    if args.period != "validation":
+        read_selection(args, snapshot if later is None else later.previous)
+    roster, window = (tasks.TASKS, args.period) if later is None else (later.roster, "test")
+    pairs = [(s, r) for r, sensors in fr.populations().items() for s in sensors if s in roster]
+    feeds = {(s, r): fr.Feed(frames, s, roster[s], r) for s, r in pairs}
     calls = 0
     for (sensor, recipe), feed in feeds.items():
         decide, _ = fr.causal(feed, recipe, availability)
         possible = sum(not availability.unresolved(sensor, now) and decide(now).reason == "ok"
-                       for now in fr.scheduled_issues(*period_bounds(tasks.TASKS[sensor], args.period)))
+                       for now in fr.scheduled_issues(*period_bounds(roster[sensor], window)))
         calls += possible if args.limit is None else min(possible, args.limit)
     if type(decision["max_issues"]) is not int or calls > decision["max_issues"]:
         raise ValueError(f"{calls} FORECASTS NEEDED, {decision['max_issues']} AUTHORIZED")
@@ -450,7 +506,7 @@ def run_generate(args: argparse.Namespace, snapshot: dict, frames: dict) -> tupl
     rows, raws = [], {}
     for (sensor, recipe), feed in feeds.items():
         started = time.perf_counter()
-        found, forecasts = fr.generate(feed, recipe, *period_bounds(tasks.TASKS[sensor], args.period), availability,
+        found, forecasts = fr.generate(feed, recipe, *period_bounds(roster[sensor], window), availability,
                                        forecasters[recipe], args.limit)
         seconds[f"{sensor}, {recipe}"] = round(time.perf_counter() - started, 3)
         rows += found
@@ -458,7 +514,7 @@ def run_generate(args: argparse.Namespace, snapshot: dict, frames: dict) -> tupl
     scope = {"trajectory": "causal", "period": args.period, "availability_sha256": availability.sha256,
              "numerical_path": SINGLE, "seed": 0, "partial": args.limit is not None, "limit": args.limit,
              "model": {k: model[k] for k in ("params", "mask", "weights_sha256")},
-             "authorization": decision}
+             "authorization": decision, **({} if later is None else later.scope)}
     return scope, {"issues.csv": ordered(rows, ["recipe", "sensor", "issue"]),
                    "forecasts.csv.gz": fr.forecast_table(raws)}, {}, {}, {
         "authorization": decision, "forecasts": len(raws), "seconds": seconds, "versions": model["versions"]}
@@ -490,35 +546,48 @@ def run_select(args: argparse.Namespace, snapshot: dict, frames: dict) -> tuple:
 
 # --replay
 def run_replay(args: argparse.Namespace, snapshot: dict, frames: dict) -> tuple:
-    picks, approval, approved_states = read_selection(args, snapshot)
+    later = read_later(args, frames)
+    origin = snapshot if later is None else later.previous
+    picks, approval, approved_states = read_selection(args, origin)
     folder = args.selection
-    if args.trajectory == "benchmark":
+    if later is not None:
+        folder = args.continues
+        read_folder(folder, "replay", trajectory=args.trajectory, period="test", snapshot=origin,
+                    selection_sha256=approval["selection_sha256"])
+        if approval[f"october_{args.trajectory}_sums_sha256"] != sha256_file(folder / SUMS):
+            raise ValueError("THE APPROVAL IS FOR OTHER OCTOBER STATES")
+        listed = (line.split("  ", 1) for line in (folder / SUMS).read_text().splitlines())
+        approved_states = {Path(name).name: digest for digest, name in listed if name.startswith("state/")}
+    elif args.trajectory == "benchmark":
         folder = args.states
         read_folder(folder, "select", trajectory="benchmark", period="validation", snapshot=snapshot)
         if approval["benchmark_sums_sha256"] != sha256_file(folder / SUMS):
             raise ValueError("THE APPROVAL IS FOR OTHER BENCHMARK STATES")
-    parts, source = history_source(args, "test", snapshot, frames)
-    starts = {s: period_bounds(tasks.TASKS[s], "test")[0] for s, _ in parts}
+    parts, source = history_source(args, "test" if later is None else fr.LATER, snapshot, frames, later)
+    starts = {s: period_bounds(part[0].task, "test")[0] for (s, _), part in parts.items()}
     positions, carried = {}, {}
     for sensor, recipe in parts:
         path = folder / "state" / state_name(sensor, recipe)
-        expected = approved_states[path.name] if args.trajectory == "causal" else None
-        saved = fr.resume(path, identity(args, snapshot, sensor, recipe), expected)
+        expected = approved_states[path.name] if later is not None or args.trajectory == "causal" else None
+        saved = fr.resume(path, identity(args, origin, sensor, recipe), expected)
         season = fr.season_of(tasks.TASKS[sensor].kind, starts[sensor])
         saved = fr.keep_arms(saved, list(report.roles(picks[recipe]).values()))
-        ended = period_bounds(tasks.TASKS[sensor], "validation")[1]
+        ended = period_bounds(tasks.TASKS[sensor], "validation" if later is None else "test")[1]
         position = fr.continue_position(saved, ended, starts[sensor], season)
         carried[state_name(sensor, recipe)] = {"sha256": sha256_file(path), "carried": position.clock is not None}
         positions[sensor, recipe] = dataclasses.replace(
-            position, identity={**position.identity, "continues": sha256_file(path)})
+            position, identity={**identity(args, snapshot, sensor, recipe), "continues": sha256_file(path)})
     replayed = replay_all(parts, "test", positions, verify_restart=True)
     out = tables(replayed, args.trajectory)
     week_table = report.weekly(out["scores"])
     if args.trajectory == "benchmark":
         claims = report.claim6(out["scores"], week_table)
     else:
-        claims = report.claim6b(out["scores"], week_table, out["issues"], picks, starts, confirmatory=False)
-    scope = {"trajectory": args.trajectory, "period": "test", "status": "exploratory", "source": source,
+        claims = report.claim6b(out["scores"], week_table, out["issues"], picks, starts,
+                                confirmatory=later is not None)
+    scope = {"trajectory": args.trajectory, "period": "test" if later is None else fr.LATER,
+             "status": "exploratory" if later is None else "confirmatory", "source": source,
+             **({} if later is None else later.scope),
              "selection_sha256": approval["selection_sha256"], "picks": picks, "starting_states": carried,
              "restart_checked": sorted(state_name(s, r) for (s, r), one in replayed.items() if one.restart_checked)}
     files = {"issues.csv": out["issues"], "contributions.csv.gz": out["contributions"],
@@ -549,7 +618,8 @@ def main(argv: Optional[list[str]] = None) -> Path:
     args = parse(argv)
     logging.basicConfig(level=logging.INFO)
     out = check_season_output(args.out, args.snapshot, *(p for p in (args.results, args.causal, args.selection,
-                                                                    args.states) if p is not None))
+                                                                    args.states, args.previous_snapshot,
+                                                                    args.continues) if p is not None))
     if out.exists():
         raise FileExistsError(f"{out} EXISTS; results are never overwritten")
     started, code = datetime.now(timezone.utc), git_state()

@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 SCHEMA = 2
 TRAJECTORIES = ("benchmark", "causal")
 PERIODS = ("validation", "test")
+LATER = "january"  # the period after the October snapshot, with the tasks of task set "january"
 CONTEXT = 28  # days, for every recipe
 STATIONS = "chronos2+stations"
 MASK = "mask0_chronos2_recent_t0.3"
@@ -105,9 +106,12 @@ class Availability:
         return [(o.start, o.end if o.end_known_at <= now else max(o.start, now)) for o in self.outages
                 if o.sensor == sensor and o.known_at is not None and o.known_at <= now]
 
-    # True once `now` is past the start of an outage of the sensor whose date of knowledge is not established.
+    # True once `now` is past the start of an outage of the sensor whose date of knowledge is not established. For a
+    # hall this ends with the season: the next one starts from the fixed factors and its inputs see nothing older.
     def unresolved(self, sensor: str, now: pd.Timestamp) -> bool:
-        return any(o.sensor == sensor and o.known_at is None and o.start < now for o in self.outages)
+        kind = tasks.TASKS[sensor].kind
+        return any(o.sensor == sensor and o.known_at is None and o.start < now
+                   and season_of(kind, o.start) == season_of(kind, now) for o in self.outages)
 
 
 # Reads the outage facts: {"snapshot_id": ..., "outages": [{"sensors": [...], "start", "end", "known_at",
@@ -141,6 +145,44 @@ def load_availability(path: Path, snapshot_id: str) -> Availability:
             if (name, pd.Timestamp(start), pd.Timestamp(end)) not in listed:
                 raise ValueError(f"NO AVAILABILITY ENTRY for {name} {start} to {end} ({reason})")
     return Availability(tuple(sorted(found, key=lambda o: (o.sensor, o.start))), hashlib.sha256(data).hexdigest())
+
+
+# --- The later period ---------------------------------------------------------------------------------------------
+
+# Stops unless the later snapshot holds the same rows as the earlier one before its cutoff `until`: for every main
+# sensor the same times and target values, each as often. Settings and states from other data would not fit.
+def check_history(earlier: dict[str, pd.DataFrame], later: dict[str, pd.DataFrame], until: pd.Timestamp) -> None:
+    for name, task in tasks.TASKS.items():
+        if task.secondary:
+            continue
+        rows = []
+        for frames in (earlier, later):
+            frame = frames[name][frames[name]["created_at"] < until]
+            values = pd.to_numeric(frame[task.column], errors="coerce").astype(float)
+            rows.append(pd.DataFrame({"time": frame["created_at"], "value": values})
+                        .sort_values(["time", "value"], ignore_index=True))
+        if not rows[0].equals(rows[1]):
+            raise ValueError(f"ROWS OF {name} BEFORE {until} DIFFER BETWEEN THE SNAPSHOTS")
+
+
+# The later tasks of the main sensors, and the status of each main sensor without one (a hall that has not reopened
+# or whose window is too short).
+def later_tasks(snapshot: Path, outages: tasks.OutageFile,
+                frames: dict[str, pd.DataFrame]) -> tuple[dict[str, SensorTask], dict[str, str]]:
+    found, notes = tasks.task_set(LATER, snapshot, outages, frames=frames)
+    return found, {name: notes[name]["status"] for name, task in tasks.TASKS.items()
+                   if not task.secondary and name not in found}
+
+
+# Stops unless the availability record and the scoring exclusions name the same outages of the main sensors: those of
+# the tasks and those of the outage file.
+def check_outages(availability: Availability, outages: tasks.OutageFile, snapshot_id: str) -> None:
+    listed = tasks.load_outages(outages, snapshot_id, tuple(tasks.TASKS))
+    scored = {(name, pd.Timestamp(start), pd.Timestamp(end)) for name, task in tasks.TASKS.items() if not task.secondary
+              for start, end, _ in (*task.exclusions, *listed.get(name, ()))}
+    differing = scored ^ {(o.sensor, o.start, o.end) for o in availability.outages}
+    if differing:
+        raise ValueError(f"OUTAGE FILE AND AVAILABILITY FILE DIFFER: {sorted(differing)}")
 
 
 # --- What an issue may see ----------------------------------------------------------------------------------------
@@ -612,19 +654,24 @@ def _locked_record(folder: Path, files: dict[str, str]) -> dict:
 # A stored run after every check of the onboarding reader: clean code, snapshot, seed, settings, recipe, tasks, the
 # rebuilt origin calendar, complete grids, targets, scales and recomputed scores. That reader works on the test
 # window, so a validation run is checked with its own window in that place.
+# later: the tasks and the outage file of the later period. The harness calls that period "test" of its task set.
 # Returns the raw deciles per (sensor, context days), without the secondary sensor.
 def read_run(folder: Path, files: dict[str, str], recipe: str, period: str, snapshot: Path,
-             frames: dict[str, pd.DataFrame]) -> dict[tuple[str, int], Cell]:
+             frames: dict[str, pd.DataFrame],
+             later: Optional[tuple[dict[str, SensorTask], tasks.OutageFile]] = None) -> dict[tuple[str, int], Cell]:
     record = _locked_record(Path(folder), files)
-    if record["model"] != recipe or record["period"] != period:
+    own, task_set, window = (tasks.TASKS, "october", period) if later is None else (later[0], LATER, "test")
+    if record["model"] != recipe or record["period"] != window:
         raise ValueError(f"RUN {record['run_id']} IS {record['model']} ON {record['period']}, NOT {recipe} ON {period}")
-    stored._metadata({**record, "period": "test"}, snapshot_identity(snapshot), "october", tasks.TASKS)
+    if later is not None:
+        later[1].verify(record)
+    stored._metadata({**record, "period": "test"}, snapshot_identity(snapshot), task_set, own)
     roster = {}
     for name in record["counts"]:
-        start, end = tasks.period_bounds(tasks.TASKS[name], period)
-        roster[name] = dataclasses.replace(tasks.TASKS[name], test_start=str(start), test_end=str(end))
+        start, end = tasks.period_bounds(own[name], window)
+        roster[name] = dataclasses.replace(own[name], test_start=str(start), test_end=str(end))
     series = {name: tasks.target_series(frames[name], task) for name, task in roster.items()}
-    stored._verify_covariates(record, roster, frames, series, "october")
+    stored._verify_covariates(record, roster, frames, series, task_set)
     stored._read(Path(folder), record, roster, series)
     rows = pd.read_csv(Path(folder) / "forecasts.csv.gz", parse_dates=["origin"], float_precision="round_trip")
     rows = rows.sort_values(["sensor", "context", "origin", "step"], ignore_index=True)
