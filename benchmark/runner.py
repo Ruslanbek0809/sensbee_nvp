@@ -35,6 +35,9 @@
 # These frames are built only by covariates.covariate_window(), which hides the future of past-only columns.
 # A trainer is called with covariates=<the known columns before the cutoff>.
 # Without covariates the calls are unchanged.
+# Text prompts (Phase E): a forecaster with a prompt_arm attribute gets covariates=[one chat prompt per context], built
+# by context_prompts.build_messages(), which hides everything from the origin on. It runs on 14-day contexts only.
+# The prompt may summarize the 28 days before the origin, which every valid origin has.
 
 import dataclasses
 import json
@@ -49,10 +52,12 @@ from typing import Callable, Optional
 import numpy as np
 import pandas as pd
 
+from benchmark import context_prompts
 from benchmark import covariates as cov
 from benchmark.metrics import METRICS, seasonal_scale, window_metrics
 from benchmark.snapshot import (
-    BUCKET_FREQ, BUCKETS_PER_DAY, MANIFEST_NAME, TIME_FORMAT, git_state, load_snapshot, sha256_file, write_raw_csv,
+    BUCKET_FREQ, BUCKETS_PER_DAY, MANIFEST_NAME, TIME_FORMAT, bucket_15min, git_state, load_snapshot, sha256_file,
+    write_raw_csv,
 )
 from benchmark.tasks import (
     CLOSURE_GAP_BUCKETS, CONTEXT_DAYS, GUARD, HORIZON, MIN_CONTEXT_COVERAGE, MIN_TRAIN_DAYS, ORIGIN_FREQ,
@@ -310,6 +315,11 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
         alone = sorted({kind for kind in kinds if kinds.count(kind) < 2})
         if trainer is None or covariates is not None or alone:
             raise ValueError(f"A POOLED RUN NEEDS A TRAINER, NO COVARIATES AND 2+ SENSORS PER KIND (alone: {alone})")
+    prompt_arm = getattr(forecaster, "prompt_arm", None)
+    if prompt_arm is not None and (context_days != (context_prompts.HISTORY_DAYS,) or covariates is not None
+                                   or target_days is not None or not set(tasks) <= set(context_prompts.SENSOR_TEXT)):
+        raise ValueError(f"PROMPT ARM {prompt_arm} NEEDS THE 14-DAY CONTEXT, NO COVARIATES, THE FULL TARGET AND ONLY "
+                         f"{list(context_prompts.SENSOR_TEXT)}")
     pooled_fits: dict[str, tuple[Optional[Forecaster], dict]] = {}
     spec = None if covariates is None else cov.COVARIATE_SETS[covariates]
     if spec is not None:
@@ -371,6 +381,11 @@ def run(forecaster: Optional[Forecaster], model: str, snapshot_dir: Path, out_ro
             contexts = [context_window(series, origin, steps, target_days=target_days) for origin in origins]
             windows = None if frame is None else [cov.covariate_window(frame, kinds, origin, context.index)
                                                   for origin, context in zip(origins, contexts)]
+            if prompt_arm is not None:
+                neighbours = {name: bucket_15min(frames[name], "temperature", "AVG")
+                              for name in context_prompts.NEIGHBOURS[sensor]}
+                windows = [context_prompts.build_messages(prompt_arm, sensor, origin, series, neighbours)
+                           for origin in origins]
             if sensor_forecaster is not None and origins:
                 quantiles, status = _predict(sensor_forecaster, contexts, levels, seed, windows,
                                              retry=task_set != "seasons")

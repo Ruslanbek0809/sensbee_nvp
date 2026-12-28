@@ -19,6 +19,7 @@ from typing import Callable, Optional
 
 from benchmark.models.autogluon_models import autogluon_forecaster
 from benchmark.models.chronos_models import chronos2_forecaster, chronos_bolt_forecaster
+from benchmark.models.context_models import context_forecaster
 from benchmark.models.finetune_models import chronos2_finetune_trainer, finetune_grid
 from benchmark.models.llmtime_models import llmtime_forecaster
 from benchmark.models.mask_models import mask_forecaster, recent_mask_forecaster
@@ -44,6 +45,7 @@ TIREX = ("NX-AI/TiRex", "63c740922493f5fbe60b277609ec62babfba2762")
 TOTO = ("Datadog/Toto-Open-Base-1.0", "0411ceb27bdf7fc3e4892e99edc8ad08192dc3c5")
 MOIRAI2_SMALL = ("Salesforce/moirai-2.0-R-small", "30f43ff08c8494f4943ae1521e9d4e94a0fbb389")
 MISTRAL_7B = ("mistralai/Mistral-7B-v0.1", "27d67f1b5f57dc0953326b2601d68371d40ea8da")
+QWEN3_14B = ("Qwen/Qwen3-14B", "40c069824f4251a91eefaf281ebe4c544efd3e18")
 # Gated (Llama 2 Community License, accepted on Hugging Face first); revision read from the HF API 2026-10-26. Its
 # context is 4k tokens (model card), so 14 days don't fit (Phase 6a plan, 6a.6).
 LLAMA2_7B = ("meta-llama/Llama-2-7b-hf", "01c7f73d771dfac7d292323805ebc428287df4f9")
@@ -183,6 +185,17 @@ FINETUNED: dict[str, Baseline] = {
 # It is kept apart from ZERO_SHOT so that the integration tests of ZERO_SHOT don't load 14.5 GB.
 LLMTIME: dict[str, Baseline] = {
     "llmtime_mistral7b": _zero_shot(llmtime_forecaster, MISTRAL_7B, (14,), "model-00001-of-00002.safetensors"),
+}
+
+
+# The LLM context arm (Phase E, family F4c) with Qwen3-14B: the 14-day history as text, without context (D0) or with it
+# (D1, D2; benchmark/context_prompts.py). D1 and D2 are named as candidates of one family, so
+# report.validation_selection picks one of them per sensor. It is kept apart from LLMTIME, whose models each get an
+# F4 test.
+CONTEXT_LLM: dict[str, Baseline] = {
+    name: Baseline(lambda arm=arm: context_forecaster(*QWEN3_14B, arm), (14,),
+                   (*QWEN3_14B, "model-00001-of-00008.safetensors"))
+    for name, arm in (("qwen3_d0", "D0"), ("qwen3_tuned_d1", "D1"), ("qwen3_tuned_d2", "D2"))
 }
 
 

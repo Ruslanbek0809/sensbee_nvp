@@ -20,6 +20,8 @@
 #   (cal for the halls, sun for the weather stations, cal_parking for parking).
 #   Fine-tuned Chronos-2 (Phase 6a, 6a.7) is "chronos2_ft_tuned_<config>"; --pooled fits one model per sensor kind.
 # - LLMTime with a local LLM. Needs the bench venv and the weights.
+# - the LLM context arm with Qwen3-14B (qwen3_d0, qwen3_tuned_d1, qwen3_tuned_d2), on Stützerbach and Eishalle only.
+#   Needs the bench venv, the weights and a CUDA GPU.
 #
 # A model runs on its default lengths unless --contexts explicitly selects default or extra lengths.
 # --target-days simulates a new weather station with Chronos-2 on a 28-day grid. Only its target history
@@ -70,7 +72,7 @@ from benchmark.covariates import COVARIATE_SETS  # noqa: E402
 from benchmark.diagnostics import stream_silences  # noqa: E402
 from benchmark.metrics import METRICS  # noqa: E402
 from benchmark.models import (  # noqa: E402
-    BASELINES, FINETUNED, LLMTIME, MASKED, TRAINED, TUNED, ZERO_SHOT, library_versions,
+    BASELINES, CONTEXT_LLM, FINETUNED, LLMTIME, MASKED, TRAINED, TUNED, ZERO_SHOT, library_versions,
 )
 from benchmark.models.chronos_models import short_target_forecaster  # noqa: E402
 from benchmark.runner import CHECK_FORECASTERS, SHORT_TARGET_DAYS, run, short_target_recipe  # noqa: E402
@@ -157,8 +159,8 @@ def main() -> None:
     parser.add_argument("--snapshot", type=Path, required=True, help="snapshot folder (with manifest.json)")
     parser.add_argument("--out", type=Path, help="parent folder; a new <run id> folder is created (not for --dry-run)")
     parser.add_argument("--model", choices=[*CHECK_FORECASTERS, *BASELINES, *ZERO_SHOT, *TRAINED, *TUNED, *FINETUNED,
-                                            *LLMTIME, *MASKED],
-                        help="check forecaster, baseline, zero-shot, trained, fine-tuned or LLMTime model")
+                                            *LLMTIME, *CONTEXT_LLM, *MASKED],
+                        help="check forecaster, baseline, zero-shot, trained, fine-tuned, LLMTime or LLM context model")
     parser.add_argument("--dry-run", action="store_true", help="list the origins per sensor and write nothing")
     parser.add_argument("--task-set", choices=(*TASK_SETS, "seasons"), default="october",
                         help="the tasks: october (TASKS), january (built from the snapshot, hall rules P1), "
@@ -183,7 +185,9 @@ def main() -> None:
                         help="trained models: one fit per sensor kind on all its sensors' data (run name + '_pooled')")
     args = parser.parse_args()
     requested = None if args.contexts is None else tuple(None if c == "all" else int(c) for c in args.contexts)
-    models = {**BASELINES, **ZERO_SHOT, **TRAINED, **TUNED, **FINETUNED, **LLMTIME, **MASKED}
+    models = {**BASELINES, **ZERO_SHOT, **TRAINED, **TUNED, **FINETUNED, **LLMTIME, **CONTEXT_LLM, **MASKED}
+    if args.model in CONTEXT_LLM and args.band_factor is not None:
+        parser.error("--band-factor doesn't apply to the LLM context models, which give point forecasts")
     if args.target_days is not None:
         if args.model != "chronos2":
             parser.error("--target-days requires --model chronos2")
