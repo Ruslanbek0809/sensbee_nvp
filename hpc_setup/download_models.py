@@ -45,10 +45,10 @@ def check_internet():
 
 # Pinned weights for --pinned: name → (model id and revision, whether local_llm.py loads it).
 def pinned_models() -> dict:
-    from benchmark.models import CHRONOS2, CHRONOS_BOLT_BASE, LLAMA2_7B, MISTRAL_7B, TIMESFM25, TIREX, TOTO
+    from benchmark.models import CHRONOS2, CHRONOS_BOLT_BASE, LLAMA2_7B, MISTRAL_7B, QWEN3_14B, TIMESFM25, TIREX, TOTO
     return {"chronos2": (CHRONOS2, False), "chronos_bolt_base": (CHRONOS_BOLT_BASE, False),
             "timesfm25": (TIMESFM25, False), "tirex": (TIREX, False), "toto": (TOTO, False),
-            "mistral7b": (MISTRAL_7B, True), "llama2_7b": (LLAMA2_7B, True)}
+            "mistral7b": (MISTRAL_7B, True), "llama2_7b": (LLAMA2_7B, True), "qwen3_14b": (QWEN3_14B, True)}
 
 
 # Pickle-format weights the LLM repos ship next to their safetensors (Mistral-7B-v0.1: 15.0 GB of .bin at the pinned
@@ -65,6 +65,13 @@ def download_pinned(name: str, pin: tuple, llm: bool, hf_home: str) -> bool:
     model_id, revision = pin
     skipped = LLM_SKIPPED if llm else []
     print(f"\nDOWNLOADING PINNED {name}: {model_id} @ {revision}")
+    if name == "qwen3_14b":
+        from hpc_setup.qwen_checkpoint import check_listing, verify_checkpoint
+        check_listing(HfApi().model_info(model_id, revision=revision, files_metadata=True))
+        snapshot_download(model_id, revision=revision, cache_dir=hf_home)
+        verify_checkpoint(Path(hf_home))
+        print("QWEN SNAPSHOT VERIFIED")
+        return True
     folder = Path(snapshot_download(model_id, revision=revision, cache_dir=hf_home if llm else None,
                                     ignore_patterns=skipped or None))
     info = HfApi().model_info(model_id, revision=revision, files_metadata=True)
@@ -145,7 +152,7 @@ def main():
     parser.add_argument(
         "--pinned",
         nargs="+",
-        help="pinned benchmark models (chronos2, chronos_bolt_base, timesfm25, tirex, toto, mistral7b, llama2_7b)"
+        help="pinned benchmark models (chronos2, chronos_bolt_base, timesfm25, tirex, toto, mistral7b, llama2_7b, qwen3_14b)"
     )
     parser.add_argument(
         "--hf-home",
