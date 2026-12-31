@@ -1209,6 +1209,7 @@ def test_f4_uses_only_its_locked_calendar(f4_runs, stride, failed):
     options = f4_runs(stride, failed)
     report = make_report(**options)
     family = pd.read_csv(report / "families.csv").set_index(["family", "sensor"]).sort_index()
+    assert family.index.is_unique
     assert family.loc["F1"].n_origins.eq(61).all() and family.loc["F4"].n_origins.eq(len(range(0, 61, stride))).all()
     assert family.loc["F4"].context.eq("28d").all()
     assert set(family.index) == {(f, s) for f in ("F1", "F4") for s in ("V", "W")}
