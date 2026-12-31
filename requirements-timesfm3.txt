@@ -1,0 +1,2 @@
+-r requirements-contemporary.txt
+timesfm[torch] @ git+https://github.com/google-research/timesfm.git@ea457bd17a31c7df4d392ceef30bcb170ae1272a

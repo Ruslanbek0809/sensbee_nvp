@@ -1,0 +1,7 @@
+-r requirements-contemporary.txt
+toto-2==2.0.0
+einops==0.8.2
+gluonts[torch]==0.17.0
+jaxtyping==0.3.11
+dd-unit-scaling==0.1.0
+matplotlib==3.10.8
