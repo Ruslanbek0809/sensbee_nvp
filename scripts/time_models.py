@@ -345,7 +345,19 @@ def runtime() -> dict:
             "machine": platform.machine(), "moirai_outside_declared_pins": True}
 
 
-# Pin the actual bytes, including config.json. The cache's own blob symlinks must stay in this repo.
+# Allow only the pinned repository blob's second hop into the shared, sharded weight store.
+def shared_weight(cache: Path, entry: Path, checksum: str, resolved: Path) -> bool:
+    if not entry.is_symlink() or os.readlink(entry) != f"../../blobs/{checksum}":
+        return False
+    blob = safe(cache / "blobs") / checksum
+    key = resolved.name
+    if not blob.is_symlink() or not re.fullmatch(r"[0-9a-f]{64}", key):
+        return False
+    return (os.readlink(blob) == f"../../blobs/{key[:2]}/{key}"
+            and safe(cache.parent / "blobs" / key[:2] / key) == resolved)
+
+
+# Pin the actual bytes. Only weights may use the shared store, never config.json.
 def check_cache(model: str, spec: dict) -> None:
     repo, revision, filename = models.ZERO_SHOT[model].weights
     require((repo, revision, filename) == (spec["repo"], spec["revision"], spec["filename"]), "MODEL PIN")
@@ -357,9 +369,11 @@ def check_cache(model: str, spec: dict) -> None:
     require({p.name for p in location.iterdir()} <= set(expected) | {"README.md", ".gitattributes"},
             "UNEXPECTED CHECKPOINT FILE")
     for name, checksum in expected.items():
-        resolved = (location / name).resolve(strict=True)
-        require(resolved.is_relative_to(cache) and resolved.is_file() and sha256_file(resolved) == checksum,
-                "CHECKPOINT CONTENT")
+        entry = location / name
+        resolved = entry.resolve(strict=True)
+        allowed = resolved.is_relative_to(cache) or (
+            name == filename and shared_weight(cache, entry, checksum, resolved))
+        require(allowed and resolved.is_file() and sha256_file(resolved) == checksum, "CHECKPOINT CONTENT")
 
 
 # Exclude all other entries from the trusted inventory, including models outside the controlled roster.

@@ -893,7 +893,7 @@ def test_four_fit_handoff_and_trace(tmp_path):
         tm.prepared(folder, anchor, args.expected_lock_sha256, lock)
 
 
-# Blob filenames are not proof of content. Cache links can point inside the expected repo only.
+# Repository-local blobs still need byte verification. Arbitrary external links stay invalid.
 def test_checkpoint_bytes_and_cache_links(tmp_path):
     name = "chronos2"
     repo, rev, filename = models.ZERO_SHOT[name].weights
@@ -918,6 +918,72 @@ def test_checkpoint_bytes_and_cache_links(tmp_path):
         (path / filename).unlink()
         (path / filename).symlink_to(outside)
         with pytest.raises(ValueError, match="CHECKPOINT CONTENT"):
+            tm.check_cache(name, pin)
+
+
+# The shared store uses a second link and a storage key distinct from the pinned content hash.
+def test_shared_checkpoint_blob(tmp_path):
+    name = "chronos2"
+    repo, rev, filename = models.ZERO_SHOT[name].weights
+    hub = tmp_path / ".cache/huggingface/hub"
+    cache = hub / ("models--" + repo.replace("/", "--"))
+    snapshot = cache / "snapshots" / rev
+    snapshot.mkdir(parents=True)
+    (cache / "blobs").mkdir()
+    sha = hashlib.sha256(b"weights").hexdigest()
+    pin = dict(repo=repo, revision=rev, filename=filename, sha256=sha)
+    key = hashlib.sha256(b"storage key").hexdigest()
+    shared = hub / "blobs" / key[:2] / key
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(b"weights")
+    blob = cache / "blobs" / sha
+    entry = snapshot / filename
+    entry.symlink_to(f"../../blobs/{sha}")
+    blob.symlink_to(f"../../blobs/{key[:2]}/{key}")
+    (snapshot / "config.json").write_bytes(b"{}")
+    with patch.object(Path, "home", autospec=True, return_value=tmp_path), \
+            patch.dict(tm.CONFIG_SHA, {name: hashlib.sha256(b"{}").hexdigest()}):
+        tm.check_cache(name, pin)
+        shared.write_bytes(b"replacement")
+        with pytest.raises(tm.GuardError, match="CHECKPOINT CONTENT"):
+            tm.check_cache(name, pin)
+        shared.write_bytes(b"weights")
+
+        # Even the same approved layout cannot put a configuration in the shared store.
+        config = snapshot / "config.json"
+        config_blob = cache / "blobs" / tm.CONFIG_SHA[name]
+        config_key = hashlib.sha256(b"config key").hexdigest()
+        config_file = hub / "blobs" / config_key[:2] / config_key
+        config_file.parent.mkdir(exist_ok=True)
+        config.rename(config_file)
+        config_blob.symlink_to(f"../../blobs/{config_key[:2]}/{config_key}")
+        config.symlink_to(f"../../blobs/{config_blob.name}")
+        with pytest.raises(tm.GuardError, match="CHECKPOINT CONTENT"):
+            tm.check_cache(name, pin)
+        config.unlink()
+        config_file.rename(config)
+
+        # A direct shortcut bypasses the repository's pinned blob.
+        entry.unlink()
+        entry.symlink_to(shared)
+        with pytest.raises(tm.GuardError, match="CHECKPOINT CONTENT"):
+            tm.check_cache(name, pin)
+        entry.unlink()
+        entry.symlink_to(f"../../blobs/{sha}")
+
+        # Matching bytes in another shard or behind an extra link are insufficient.
+        wrong = hub / "blobs" / "ff" / key
+        wrong.parent.mkdir(exist_ok=True)
+        wrong.write_bytes(b"weights")
+        blob.unlink()
+        blob.symlink_to(f"../../blobs/ff/{key}")
+        with pytest.raises(tm.GuardError, match="CHECKPOINT CONTENT"):
+            tm.check_cache(name, pin)
+        blob.unlink()
+        blob.symlink_to(f"../../blobs/{key[:2]}/{key}")
+        shared.unlink()
+        shared.symlink_to(wrong)
+        with pytest.raises(tm.GuardError, match="UNSAFE PATH"):
             tm.check_cache(name, pin)
 
 
