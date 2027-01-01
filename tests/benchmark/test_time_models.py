@@ -674,6 +674,31 @@ def test_report_supplement_boundary(tmp_path):
             tm.report_source(tmp_path, "supplement")
 
 
+# A failed import, missing cache or budget stop must prevent the first model and reap the setup process.
+def test_font_setup_failure_and_cleanup(tmp_path):
+    args = tm.argparse.Namespace(max_seconds=1800, max_mib=4096)
+    for mode in ("missing", "failed", "deadline"):
+        scratch = tm.destination(tmp_path / mode)
+        monitor = tm.Monitor(tmp_path, scratch, args, lambda *a, **k: None, 0)
+        process = create_autospec(tm.subprocess.Popen, instance=True)
+        process.returncode = 1 if mode == "failed" else 0
+        process.poll.side_effect = [None, 0] if mode == "deadline" else [process.returncode]
+
+        # A failed setup may still leave a file behind.
+        def start(*args, **kwargs):
+            if mode == "failed":
+                (scratch / "mpl" / "fontlist-v123.json").write_text("{}")
+            return process
+
+        with patch.object(tm.subprocess, "Popen", autospec=True, side_effect=start), \
+                patch.object(monitor, "tick", autospec=True, side_effect=ValueError("BUDGET EXHAUSTED")), \
+                patch.object(tm.time, "sleep", autospec=True), \
+                patch.object(tm, "stop_worker", autospec=True) as cleanup:
+            with pytest.raises(ValueError, match="BUDGET" if mode == "deadline" else "FONT CACHE"):
+                monitor.prepare_fonts()
+        cleanup.assert_called_once_with(process)
+
+
 # Drive every scheduled worker through the real controller, event journal and final readback.
 # In-memory subprocess messages replace the model environments. The machine and clock are synthetic.
 def test_controller_trace_and_missing_worker(tmp_path):
@@ -733,7 +758,21 @@ def test_controller_trace_and_missing_worker(tmp_path):
     process.stdout = create_autospec(io.BytesIO, instance=True)
     process.pid = 415
     process.returncode = process.poll.return_value = 0
-    with patch.object(tm.subprocess, "Popen", autospec=True, return_value=process) as launch, \
+
+    # On a cold cache the first Lightning import would start font discovery inside the model worker.
+    def spawn(command, **kwargs):
+        cache = Path(kwargs["env"]["MPLCONFIGDIR"])
+        assert cache == scratch / "mpl"
+        fonts = cache / "fontlist-v123.json"
+        if command[-1] == "import matplotlib.font_manager":
+            assert not requests and kwargs["start_new_session"]
+            assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+            fonts.write_text("{}")
+        else:
+            assert fonts.is_file(), "font discovery would run inside the worker"
+        return process
+
+    with patch.object(tm.subprocess, "Popen", autospec=True, side_effect=spawn) as launch, \
             patch.object(tm, "messages", autospec=True, side_effect=stream), \
             patch.object(tm, "conditions", autospec=True, side_effect=sample), \
             patch.object(tm, "memory", autospec=True, return_value={"children": []}), \
@@ -747,13 +786,24 @@ def test_controller_trace_and_missing_worker(tmp_path):
         timer.monotonic.side_effect = lambda: clock[0]
         timer.monotonic_ns.side_effect = range(1, 3000)
         tm.run(args, lock, path, scratch, 0)
-    assert launch.call_count == len({j["worker"] for j in requests}) == 66
+    assert launch.call_count == 1 + len(requests)
+    assert len(requests) == len({j["worker"] for j in requests}) == 66
     assert [(j["repeat"], j["model"], j["sensor"]) for j in requests] == list(tm.schedule("A"))
     receipt, observed = tm.read_run(path)
     assert len(observed) == 3432
     assert sum(r["stage"] == "measured" for r in observed) == 3300
     tm.check_attempt(receipt, observed, lock, header["lock"])
     events = receipt["events"]
+    setup, = [e for e in events if e["kind"] == "font_cache"]
+    assert setup["elapsed_ns"] > 0
+    absent = [e for e in events if e["kind"] != "font_cache"]
+    with pytest.raises(ValueError, match="FONT CACHE"):
+        tm.check_attempt(dict(receipt, events=absent), observed, lock, header["lock"])
+    # A CPU sample from before setup cannot count toward the idle minute.
+    late = absent.copy()
+    late.insert(next(i for i, e in enumerate(late) if e["kind"] == "launch"), setup)
+    with pytest.raises(ValueError, match="IDLE WINDOW"):
+        tm.check_attempt(dict(receipt, events=late), observed, lock, header["lock"])
     ready = next(e for e in events if e["kind"] == "ready")
     ready["baseline_rss_bytes"] = 0
     with pytest.raises(ValueError, match="STARTUP"):
@@ -865,6 +915,7 @@ def test_four_fit_handoff_and_trace(tmp_path):
 
     # The next worker can access only its detached directory and authenticated fit receipt.
     def launch(job, monitor):
+        preflight.assert_called_once_with(monitor)
         key = tm.cell(job["model"], job["sensor"])
         calls.append((job["mode"], key))
         answer = {"worker": f"{len(calls):032x}", "pid": len(calls)}
@@ -880,7 +931,8 @@ def test_four_fit_handoff_and_trace(tmp_path):
         return dict(answer, attempts=[reference, reference])
 
     with patch.object(tm, "launch", autospec=True, side_effect=launch), \
-            patch.object(tm.Monitor, "preflight", autospec=True), patch.object(tm.Monitor, "tick", autospec=True), \
+            patch.object(tm.Monitor, "preflight", autospec=True) as preflight, \
+            patch.object(tm.Monitor, "tick", autospec=True), \
             patch.object(tm, "runtime", autospec=True, return_value=lock["runtime"]), \
             patch.object(tm, "release", autospec=True, return_value=lock["release"]):
         anchor = tm.prepare(args, lock, folder, scratch, tm.time.monotonic())

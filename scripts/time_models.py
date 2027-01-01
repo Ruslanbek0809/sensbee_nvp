@@ -310,6 +310,12 @@ def environment() -> dict:
             "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"}
 
 
+# Keep temporary files and the font cache local to this preparation or timing session.
+def worker_environment(scratch: Path) -> dict:
+    return {**environment(), "TMPDIR": str(scratch), "MPLCONFIGDIR": str(scratch / "mpl"),
+            "NUMBA_CACHE_DIR": str(scratch / "numba"), "JOBLIB_TEMP_FOLDER": str(scratch)}
+
+
 # Run a fixed utility without shell interpretation. Never write child diagnostics to the artifacts.
 def command(*args: str, timeout: int = 10) -> str:
     return subprocess.run(args, cwd=ROOT, env=environment(), stdin=subprocess.DEVNULL, capture_output=True,
@@ -1084,8 +1090,30 @@ class Monitor:
         if cpu:
             self.last_cpu = now
 
-    # Require two clean second samples one minute apart, with the same monitoring in between.
+    # Lightning imports Matplotlib. On macOS a cold font scan can start system_profiler descendants.
+    # Complete discovery in an isolated setup session, never inside a model worker or its timers.
+    def prepare_fonts(self) -> None:
+        cache = safe(self.scratch / "mpl")
+        cache.mkdir(mode=0o700)
+        process = subprocess.Popen([str(BENCH), "-IB", "-c", "import matplotlib.font_manager"],
+                                   cwd=ROOT, env=worker_environment(self.scratch), start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            while process.poll() is None:
+                self.tick()
+                time.sleep(0.1)
+        finally:
+            stop_worker(process)
+        files = list(cache.glob("fontlist-v*.json"))
+        require(process.returncode == 0 and len(files) == 1 and regular(files[0]).stat().st_size > 0,
+                "FONT CACHE SETUP")
+
+    # Charge setup to the command budget, then require a full idle minute before the first worker.
     def preflight(self) -> None:
+        self.tick(cpu=True)
+        start = time.monotonic_ns()
+        self.prepare_fonts()
+        self.event("font_cache", elapsed_ns=time.monotonic_ns() - start)
         self.tick(cpu=True)
         end = self.last + 60
         while time.monotonic() < end:
@@ -1299,8 +1327,7 @@ def launch(job: dict, monitor: Monitor, journal: Journal | None = None) -> dict:
     monitor.tick(force=True)
     job = dict(job, worker=uuid.uuid4().hex)
     model, sensor = job["model"], job["sensor"]
-    env = {**environment(), "TMPDIR": str(monitor.scratch), "MPLCONFIGDIR": str(monitor.scratch / "mpl"),
-           "NUMBA_CACHE_DIR": str(monitor.scratch / "numba"), "JOBLIB_TEMP_FOLDER": str(monitor.scratch)}
+    env = worker_environment(monitor.scratch)
     start = time.monotonic_ns()
     process = subprocess.Popen(worker_command(model, sensor), cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1361,12 +1388,17 @@ def audit_events(events: list, rows: list, header: dict, lock: dict) -> None:
     require("hardware" in samples[0] and "top" in samples[0], "NO INITIAL CONDITIONS")
     worker_events = []
     before = []
+    fonts_ready = False
     for event in events:
-        if event["kind"] == "sample":
-            if not worker_events and "top" in event["sample"]:
+        if event["kind"] == "font_cache":
+            require(not fonts_ready and not worker_events and event["elapsed_ns"] > 0, "FONT CACHE SETUP")
+            fonts_ready = True
+        elif event["kind"] == "sample":
+            if fonts_ready and not worker_events and "top" in event["sample"]:
                 before.append(event["sample"]["elapsed"])
         else:
             worker_events.append(event)
+    require(fonts_ready, "MISSING FONT CACHE SETUP")
     require(len(before) >= 2 and before[-1] - before[0] >= 60, "NO IDLE WINDOW")
     sequence = ["launch", "ready", "threads", "threads", "threads", "done", "exit"]
     jobs = list(schedule(header["label"]))
